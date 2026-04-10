@@ -3,8 +3,10 @@
 // VERSION MARKER: If you see this in service worker console, the latest code is loaded.
 console.log('[BG] ===== BACKGROUND v4.2 (variable-by-default) LOADED =====');
 importScripts('shared_site_registry.js');
+importScripts('destination_grounding.js');
 importScripts('explore_completion_utils.js');
 const SiteGrounding = globalThis.EnhancivitySiteRegistry;
+const DestinationGrounding = globalThis.EnhancivityDestinationGrounding;
 const ExploreCompletionUtils = globalThis.EnhancivityExploreCompletionUtils;
 // Responsibilities:
 //   1. Auth (email/password + Google OAuth)
@@ -8356,7 +8358,17 @@ async function handleMessage(request, sender) {
     // Skip pre-chain recipe match and let the chain system handle everything in order.
     const _siteDomainForGuard = url ? new URL(url).hostname : '';
     const _isMailDomain = /mail\.google\.com|outlook\.live\.com|mail\.yahoo\.com/i.test(_siteDomainForGuard);
-    if (!skipRecipeCheck && !inlineGmailDraftRequest && !(isMultiSitePrompt && _isMailDomain)) try {
+    const shouldSkipRecipeReplay = DestinationGrounding?.shouldSkipCurrentSiteRecipeReplay
+      ? DestinationGrounding.shouldSkipCurrentSiteRecipeReplay({
+        prompt: userPrompt,
+        currentUrl: url,
+        siteHint: effectiveSiteHint || null,
+      })
+      : false;
+    if (!skipRecipeCheck &&
+        !inlineGmailDraftRequest &&
+        !(isMultiSitePrompt && _isMailDomain) &&
+        !shouldSkipRecipeReplay) try {
       const siteDomain = _siteDomainForGuard;
       if (siteDomain && userPrompt) {
         const recipeRes = await fetch(
@@ -8580,6 +8592,9 @@ async function handleMessage(request, sender) {
     } catch (recipeErr) {
       // Non-critical — fall through to normal AI flow
       console.warn('[BG] Recipe check failed (non-fatal):', recipeErr.message);
+    }
+    if (shouldSkipRecipeReplay) {
+      console.log('[BG] Skipping current-site recipe replay because the prompt destination conflicts with the current tab.');
     }
 
     // ── CHAIN EXECUTION: Multi-site request decomposition ──
@@ -10063,6 +10078,14 @@ async function handleMessage(request, sender) {
     if (inlineGmailDraftRequest) {
       data = normalizeInlineGmailDraftResponse(data, pageContext);
     }
+    data = DestinationGrounding?.normalizeDestinationRoutingResponse
+      ? DestinationGrounding.normalizeDestinationRoutingResponse({
+        prompt: userPrompt,
+        currentUrl: url,
+        response: data,
+        siteHint: effectiveSiteHint || null,
+      })
+      : data;
 
     // ── Chat-to-memory: harvest personal info from chat messages ─────────────
     // Fire-and-forget — does not delay the AI response. The fetch() call itself
