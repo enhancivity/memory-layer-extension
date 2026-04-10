@@ -3073,6 +3073,273 @@ async function takePageSnapshot(tabId) {
   }
 }
 
+const SID_TARGETED_ACTIONS = new Set([
+  'click_element',
+  'type_text',
+  'read_element',
+  'select_option',
+  'fill_field',
+  'scroll_to',
+]);
+
+function normalizeGroundingText(value) {
+  return String(value || '')
+    .replace(/\[current value:[^\]]*\]/ig, ' ')
+    .replace(/\[state:[^\]]*\]/ig, ' ')
+    .replace(/\[empty\]\s*/ig, ' ')
+    .replace(/label:\s*"[^\"]*"/ig, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function tokenizeGroundingText(value) {
+  return normalizeGroundingText(value)
+    .split(/[^a-z0-9]+/i)
+    .filter((token) => token.length >= 2);
+}
+
+function countSharedGroundingTokens(a, b) {
+  const aTokens = new Set(tokenizeGroundingText(a));
+  const bTokens = new Set(tokenizeGroundingText(b));
+  let shared = 0;
+  for (const token of aTokens) {
+    if (bTokens.has(token)) shared++;
+  }
+  return shared;
+}
+
+function buildGroundingRebindDetails(previousEl = {}, candidate = {}, actionType = '') {
+  const targetText = normalizeGroundingText(previousEl.text);
+  const candidateText = normalizeGroundingText(candidate.text);
+  const targetAria = normalizeGroundingText(previousEl?.aria?.label || previousEl?.attrs?.ariaLabel || '');
+  const candidateAria = normalizeGroundingText(candidate?.aria?.label || candidate?.attrs?.ariaLabel || '');
+  const targetName = normalizeGroundingText(previousEl?.attrs?.name || '');
+  const candidateName = normalizeGroundingText(candidate?.attrs?.name || '');
+  const targetPlaceholder = normalizeGroundingText(previousEl?.attrs?.placeholder || '');
+  const candidatePlaceholder = normalizeGroundingText(candidate?.attrs?.placeholder || '');
+  const targetTitle = normalizeGroundingText(previousEl?.attrs?.title || '');
+  const candidateTitle = normalizeGroundingText(candidate?.attrs?.title || '');
+  const targetIconMeaning = normalizeGroundingText(previousEl?.attrs?.iconMeaning || '');
+  const candidateIconMeaning = normalizeGroundingText(candidate?.attrs?.iconMeaning || '');
+  const targetSection = normalizeGroundingText(previousEl.section);
+  const candidateSection = normalizeGroundingText(candidate.section);
+  const targetContext = normalizeGroundingText(previousEl.context);
+  const candidateContext = normalizeGroundingText(candidate.context);
+
+  let score = 0;
+  let strongAnchors = 0;
+  let identityAnchors = 0;
+
+  if (previousEl.type && candidate.type) {
+    score += previousEl.type === candidate.type ? 4 : -4;
+  }
+
+  if (actionType === 'type_text' || actionType === 'fill_field') {
+    if (candidate.isEditable) {
+      score += 6;
+      strongAnchors += 1;
+    } else {
+      score -= 8;
+    }
+  }
+
+  if (targetText && candidateText) {
+    if (candidateText === targetText) {
+      score += 9;
+      strongAnchors += 1;
+      identityAnchors += 1;
+    } else if (candidateText.includes(targetText) || targetText.includes(candidateText)) {
+      score += 6;
+      strongAnchors += 1;
+      identityAnchors += 1;
+    } else {
+      const shared = countSharedGroundingTokens(targetText, candidateText);
+      if (shared >= 2) {
+        score += 3 + Math.min(shared, 3);
+        identityAnchors += 1;
+      }
+    }
+  }
+
+  if (targetAria && candidateAria) {
+    if (candidateAria === targetAria) {
+      score += 8;
+      strongAnchors += 1;
+      identityAnchors += 1;
+    } else if (candidateAria.includes(targetAria) || targetAria.includes(candidateAria)) {
+      score += 5;
+      strongAnchors += 1;
+      identityAnchors += 1;
+    } else {
+      const shared = countSharedGroundingTokens(targetAria, candidateAria);
+      if (shared >= 2) {
+        score += 3;
+        identityAnchors += 1;
+      }
+    }
+  }
+
+  if (targetName && candidateName && candidateName === targetName) {
+    score += 7;
+    strongAnchors += 1;
+    identityAnchors += 1;
+  }
+  if (targetPlaceholder && candidatePlaceholder && candidatePlaceholder === targetPlaceholder) {
+    score += 7;
+    strongAnchors += 1;
+    identityAnchors += 1;
+  }
+  if (targetTitle && candidateTitle && candidateTitle === targetTitle) {
+    score += 5;
+    strongAnchors += 1;
+    identityAnchors += 1;
+  }
+
+  if (previousEl.inModal === candidate.inModal) {
+    score += 3;
+  } else {
+    score -= 4;
+  }
+
+  if (targetSection && candidateSection) {
+    if (candidateSection === targetSection) {
+      score += 4;
+      strongAnchors += 1;
+    } else if (candidateSection.includes(targetSection) || targetSection.includes(candidateSection)) {
+      score += 2;
+    }
+  }
+
+  if (targetContext && candidateContext) {
+    const sharedContext = countSharedGroundingTokens(targetContext, candidateContext);
+    if (sharedContext >= 2) score += 2;
+  }
+
+  if (previousEl.pos && candidate.pos) {
+    if (previousEl.pos === candidate.pos) {
+      score += 3;
+      strongAnchors += 1;
+    } else {
+      score -= 1;
+    }
+  }
+
+  if (typeof previousEl.xPct === 'number' && typeof candidate.xPct === 'number' &&
+      typeof previousEl.yPct === 'number' && typeof candidate.yPct === 'number') {
+    const distance = Math.abs(previousEl.xPct - candidate.xPct) + Math.abs(previousEl.yPct - candidate.yPct);
+    if (distance <= 0.08) {
+      score += 4;
+      strongAnchors += 1;
+    } else if (distance <= 0.18) {
+      score += 2;
+    } else if (distance >= 0.45) {
+      score -= 2;
+    }
+  }
+
+  if (previousEl?.attrs?.iconMeaning && candidate?.attrs?.iconMeaning &&
+      previousEl.attrs.iconMeaning === candidate.attrs.iconMeaning) {
+    score += 5;
+    strongAnchors += 1;
+    identityAnchors += 1;
+  }
+
+  if (previousEl.isDisabled !== candidate.isDisabled) {
+    score -= 2;
+  }
+
+  const actionRequiresIdentityAnchor = [
+    'click_element',
+    'read_element',
+    'select_option',
+    'scroll_to',
+  ].includes(actionType);
+  const previousHasExplicitIdentity = !!(
+    targetText || targetAria || targetName || targetPlaceholder || targetTitle || targetIconMeaning
+  );
+  const candidateHasExplicitIdentity = !!(
+    candidateText || candidateAria || candidateName || candidatePlaceholder || candidateTitle || candidateIconMeaning
+  );
+
+  if (actionRequiresIdentityAnchor &&
+      previousHasExplicitIdentity &&
+      candidateHasExplicitIdentity &&
+      identityAnchors === 0) {
+    return { score: Number.NEGATIVE_INFINITY, strongAnchors: 0 };
+  }
+
+  return { score, strongAnchors };
+}
+
+function tryRebindGroundingTarget(action, previousSnapshot, freshSnapshot) {
+  const previousEl = previousSnapshot?.semanticElements?.find((element) => element.sid === action?.target);
+  const freshElements = Array.isArray(freshSnapshot?.semanticElements) ? freshSnapshot.semanticElements : [];
+  if (!previousEl || !freshElements.length) return null;
+
+  const candidates = freshElements
+    .map((candidate) => ({
+      candidate,
+      ...buildGroundingRebindDetails(previousEl, candidate, action?.type || ''),
+    }))
+    .filter((result) => Number.isFinite(result.score))
+    .sort((a, b) => b.score - a.score);
+
+  const best = candidates[0] || null;
+  const second = candidates[1] || null;
+  if (!best) return null;
+  if (best.score < 12 || best.strongAnchors < 2) return null;
+  if (second && second.score >= 10 && Math.abs(best.score - second.score) <= 2) return null;
+
+  return {
+    target: best.candidate.sid,
+    previousTarget: action.target,
+    previousLabel: previousEl.text || previousEl?.attrs?.ariaLabel || action.target,
+    nextLabel: best.candidate.text || best.candidate?.attrs?.ariaLabel || best.candidate.sid,
+    score: best.score,
+  };
+}
+
+async function getLiveGroundingState(tabId) {
+  try {
+    const result = await safeSendMessage(tabId, {
+      type: 'explore_action',
+      actionType: 'grounding_state',
+    }, 'content_explore.js');
+    return result?.groundingState || null;
+  } catch (err) {
+    console.warn('[Explore] Grounding state probe failed:', err.message);
+    return null;
+  }
+}
+
+async function validatePreActionGrounding(tabId, action, snapshot) {
+  if (!action?.target || !SID_TARGETED_ACTIONS.has(action.type) || !snapshot?.groundingState) {
+    return { stale: false, rebound: null, freshSnapshot: null };
+  }
+
+  const liveState = await getLiveGroundingState(tabId);
+  if (!liveState) return { stale: false, rebound: null, freshSnapshot: null };
+
+  const snapshotState = snapshot.groundingState;
+  const isStale = liveState.url !== snapshotState.url ||
+    liveState.fingerprint !== snapshotState.fingerprint ||
+    liveState.mutationEpoch !== snapshotState.mutationEpoch;
+
+  if (!isStale) {
+    return { stale: false, rebound: null, freshSnapshot: null, liveState };
+  }
+
+  const freshSnapshot = await takePageSnapshot(tabId);
+  const rebound = tryRebindGroundingTarget(action, snapshot, freshSnapshot);
+  return {
+    stale: true,
+    rebound,
+    freshSnapshot,
+    liveState,
+  };
+}
+
 // Re-inject content_universal.js and return page text for post-action verification
 async function scrapePageState(tabId) {
   try {
@@ -4748,7 +5015,7 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
       await hudUpdate(currentTabId, `explore-${step}`, 'processing', 'Observing page...');
       await updateExplorationProgress(step, maxSteps, 'Observing page...', 'running');
 
-      const snapshot = await takePageSnapshot(currentTabId);
+      let snapshot = await takePageSnapshot(currentTabId);
 
       // TAB CLOSED: If snapshot signals tab is gone, abort immediately
       if (snapshot._tabClosed) {
@@ -5958,6 +6225,38 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
       const actionDesc = decision.nextAction.description || decision.nextAction.type || 'Action';
       await hudUpdate(currentTabId, `explore-${step}`, 'processing', actionDesc);
       await updateExplorationProgress(step, maxSteps, actionDesc, 'running');
+      if (decision.nextAction?.target && SID_TARGETED_ACTIONS.has(decision.nextAction.type)) {
+        const groundingCheck = await validatePreActionGrounding(currentTabId, decision.nextAction, snapshot);
+        if (groundingCheck.stale) {
+          if (groundingCheck.rebound) {
+            const rebound = groundingCheck.rebound;
+            snapshot = groundingCheck.freshSnapshot || snapshot;
+            console.warn(`[Explore] Step ${step}: GROUNDING_REBIND ${rebound.previousTarget} -> ${rebound.target} (${rebound.score})`);
+            stepLog.push({
+              step,
+              action: { type: 'grounding_rebind', description: `Rebound stale target ${rebound.previousTarget} -> ${rebound.target}` },
+              result: { success: true },
+              observation: `Grounding changed before execution. Safely rebound "${rebound.previousLabel}" to "${rebound.nextLabel}" using the fresh snapshot.`,
+            });
+            decision.nextAction = {
+              ...decision.nextAction,
+              target: rebound.target,
+            };
+          } else {
+            snapshot = groundingCheck.freshSnapshot || snapshot;
+            console.warn(`[Explore] Step ${step}: GROUNDING_STALE - discarding ${decision.nextAction.type}(${decision.nextAction.target}) and re-observing.`);
+            stepLog.push({
+              step,
+              action: { type: 'grounding_refresh', description: `Discarded stale ${decision.nextAction.type}` },
+              result: { success: false, failureReason: 'GROUNDING_STALE' },
+              observation: 'The page changed after planning and the target could not be re-bound unambiguously. Re-observing before taking the next action.',
+            });
+            await hudUpdate(currentTabId, `explore-${step}`, 'processing', 'Page changed - refreshing grounding');
+            await updateExplorationProgress(step, maxSteps, 'Page changed - refreshing grounding', 'running');
+            continue;
+          }
+        }
+      }
 
       // ── LAYER 2: Capture pre-action snapshot for heuristic completion detection ──
       const preActionSnapshot = { url: snapshot.url, mainContent: snapshot.mainContent };

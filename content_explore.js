@@ -51,6 +51,210 @@
     return false;
   }
 
+  function collapseGroundingText(text) {
+    return String(text || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function hashGroundingText(value) {
+    const text = collapseGroundingText(value);
+    let hash = 0;
+    for (let i = 0; i < text.length; i++) {
+      hash = ((hash << 5) - hash) + text.charCodeAt(i);
+      hash |= 0;
+    }
+    return String(hash);
+  }
+
+  function buildDomFingerprint() {
+    const body = document.body;
+    if (!body) return 'nobody';
+
+    const allEls = body.querySelectorAll('*');
+    let elCount = 0;
+    let interactive = 0;
+    let imgCount = 0;
+    const interactiveLabels = [];
+    const textSnippets = [];
+    const SKIP_TEXT_TAGS = new Set([
+      'SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'IFRAME', 'CANVAS',
+      'VIDEO', 'AUDIO', 'IMG', 'PICTURE', 'SOURCE', 'TEMPLATE',
+    ]);
+
+    for (let i = 0; i < allEls.length; i++) {
+      const el = allEls[i];
+      if (isEnhancivityOwnedNode(el)) continue;
+
+      elCount++;
+      const tag = el.tagName;
+      const role = String(el.getAttribute?.('role') || '').toLowerCase();
+      const isInteractive = tag === 'BUTTON' || tag === 'A' || tag === 'INPUT' ||
+        tag === 'SELECT' || tag === 'TEXTAREA' ||
+        role === 'button' || role === 'link' || role === 'textbox' ||
+        role === 'searchbox' || role === 'combobox' || role === 'option';
+
+      if (isInteractive) {
+        interactive++;
+        if (interactiveLabels.length < 24) {
+          const label = collapseGroundingText(
+            el.innerText ||
+            el.textContent ||
+            el.value ||
+            el.getAttribute?.('aria-label') ||
+            el.getAttribute?.('title') ||
+            el.getAttribute?.('placeholder') ||
+            ''
+          ).slice(0, 60);
+          if (label) interactiveLabels.push(label);
+        }
+      }
+      if (tag === 'IMG') imgCount++;
+    }
+
+    const walker = document.createTreeWalker(
+      body,
+      NodeFilter.SHOW_TEXT,
+      {
+        acceptNode(node) {
+          const parent = node.parentElement;
+          if (!parent) return NodeFilter.FILTER_REJECT;
+          if (isEnhancivityOwnedNode(parent)) return NodeFilter.FILTER_REJECT;
+          if (SKIP_TEXT_TAGS.has(parent.tagName)) return NodeFilter.FILTER_REJECT;
+          const text = collapseGroundingText(node.textContent || '');
+          if (!text || text.length < 2) return NodeFilter.FILTER_REJECT;
+          try {
+            const style = window.getComputedStyle(parent);
+            if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || 1) === 0) {
+              return NodeFilter.FILTER_REJECT;
+            }
+            const rect = parent.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) return NodeFilter.FILTER_REJECT;
+          } catch {
+            return NodeFilter.FILTER_REJECT;
+          }
+          return NodeFilter.FILTER_ACCEPT;
+        },
+      }
+    );
+
+    let textChars = 0;
+    while (walker.nextNode() && textSnippets.length < 24 && textChars < 1600) {
+      const snippet = collapseGroundingText(walker.currentNode.textContent || '').slice(0, 80);
+      if (!snippet) continue;
+      textSnippets.push(snippet);
+      textChars += snippet.length;
+    }
+
+    return [
+      location.href,
+      elCount,
+      interactive,
+      imgCount,
+      textChars,
+      hashGroundingText(interactiveLabels.join('|')),
+      hashGroundingText(textSnippets.join('|')),
+    ].join(':');
+  }
+
+  function ensureGroundingTracker() {
+    if (window.__enhGroundingTracker) return window.__enhGroundingTracker;
+
+    const tracker = {
+      epoch: 0,
+      lastMutationAt: Date.now(),
+    };
+
+    const shouldIgnoreMutation = (record) => {
+      const target = record?.target;
+      if (!target) return true;
+      if (record.type === 'attributes' && record.attributeName === 'data-enh-sid') return true;
+      if (record.type === 'attributes' && record.attributeName === 'data-enh-grounding-owned') return true;
+      if (target.nodeType === Node.ELEMENT_NODE && isEnhancivityOwnedNode(target)) return true;
+      if (target.nodeType === Node.TEXT_NODE && isEnhancivityOwnedNode(target.parentElement)) return true;
+      return false;
+    };
+
+    const bumpEpoch = () => {
+      tracker.epoch += 1;
+      tracker.lastMutationAt = Date.now();
+    };
+
+    const observer = new MutationObserver((records) => {
+      if (!Array.isArray(records) || records.length === 0) return;
+      if (records.every(shouldIgnoreMutation)) return;
+      bumpEpoch();
+    });
+
+    try {
+      const root = document.documentElement || document.body;
+      if (root) {
+        observer.observe(root, {
+          subtree: true,
+          childList: true,
+          characterData: true,
+          attributes: true,
+        });
+      }
+    } catch {}
+
+    if (!window.__enhGroundingHistoryPatched) {
+      const wrapHistoryMethod = (methodName) => {
+        const original = history[methodName];
+        if (typeof original !== 'function') return;
+        history[methodName] = function(...args) {
+          const result = original.apply(this, args);
+          bumpEpoch();
+          return result;
+        };
+      };
+      wrapHistoryMethod('pushState');
+      wrapHistoryMethod('replaceState');
+      window.addEventListener('popstate', bumpEpoch, true);
+      window.__enhGroundingHistoryPatched = true;
+    }
+
+    tracker.observer = observer;
+    window.__enhGroundingTracker = tracker;
+    return tracker;
+  }
+
+  function getCurrentGroundingState() {
+    const tracker = ensureGroundingTracker();
+    return {
+      url: location.href,
+      fingerprint: buildDomFingerprint(),
+      mutationEpoch: tracker?.epoch || 0,
+    };
+  }
+
+  function clearSemanticIds(root) {
+    if (!root?.querySelectorAll) return;
+
+    try {
+      for (const node of root.querySelectorAll('[data-enh-sid]')) {
+        try { node.removeAttribute('data-enh-sid'); } catch {}
+      }
+    } catch {}
+
+    try {
+      const hosts = root.querySelectorAll('*');
+      for (const host of hosts) {
+        if (host.shadowRoot) clearSemanticIds(host.shadowRoot);
+      }
+    } catch {}
+  }
+
+  function buildStaleTargetResult(target, actionLabel) {
+    const recovery = getRecoverySnapshot();
+    return {
+      success: false,
+      errorType: 'STALE_TARGET',
+      staleTarget: true,
+      missingTargetSid: target,
+      error: `Element not found: ${target}. The page changed before ${actionLabel}.${recovery}`,
+      observation: `FAILED: target "${target}" is stale or no longer present before ${actionLabel}.`,
+    };
+  }
+
   function normalizeSessionActionHistoryEntry(entry = {}) {
     return {
       step: Number.isFinite(entry.step) ? entry.step : null,
@@ -1122,6 +1326,7 @@
 
       const el = findBySid(target);
       if (!el) {
+        return buildStaleTargetResult(target, 'clicking the target');
         return {
           success: false,
           error: `Element not found: ${target}. The element may have been removed or the page changed.${getRecoverySnapshot()}`,
@@ -1221,6 +1426,7 @@
 
       const el = findBySid(target);
       if (!el) {
+        return buildStaleTargetResult(target, 'reading the target');
         return {
           success: false,
           error: `Element not found: ${target}. Cannot read — element may have been removed or page changed.${getRecoverySnapshot()}`,
@@ -1255,6 +1461,8 @@
       // - A form-group div was tagged but the real input is nested inside
       let el = findBySid(target);
       if (!el) {
+        console.warn(`[type_text] SID not found: "${target}". Refusing to guess a replacement input.`);
+        return buildStaleTargetResult(target, 'typing into the target');
         // ── FALLBACK: Find the dominant editable input on the page ──
         // When SID resolution fails (page changed, element re-rendered, SPA navigation),
         // try to find the most prominent input field. This is especially important for
@@ -2245,6 +2453,7 @@
 
       const el = findBySid(target);
       if (!el) {
+        return buildStaleTargetResult(target, 'selecting an option');
         return {
           success: false,
           error: `Element not found: ${target}. Cannot select option.${getRecoverySnapshot()}`,
@@ -2525,6 +2734,7 @@
 
       const el = findBySid(target);
       if (!el) {
+        return buildStaleTargetResult(target, 'scrolling to the target');
         return {
           success: false,
           error: `Element not found: ${target}. Cannot scroll to it — element may have been removed.${getRecoverySnapshot()}`,
@@ -2717,11 +2927,16 @@
         } catch (_) {} // Non-fatal — proceed with snapshot even if stability wait fails
       }
 
-      // Build a compact semantic map
-      // Increased to 100 to capture dropdown/menu items that appear after clicks
-      const MAX_ELEMENTS = 100;
+      // Build a ranked semantic map.
+      // We collect candidates first, then rank them so important inputs/buttons
+      // are not dropped just because header/nav items appeared earlier in the DOM.
+      const MAX_ELEMENTS = 250;
+      const MAX_CANDIDATES = 1200;
       const elements = [];
+      const rawCandidates = [];
       let counter = 0;
+
+      clearSemanticIds(document);
 
       // ── Icon-to-meaning mapping ──────────────────────────────────
       // Many sites use icons instead of text. This maps common icon
@@ -3313,9 +3528,6 @@
 
       // Build rich element metadata (shared by walkContainer and walkPage)
       function buildElementEntry(node, type, text, isModal) {
-        const sid = `${type.slice(0, 4)}-${counter++}`;
-        try { node.setAttribute('data-enh-sid', sid); } catch {}
-
         const attrs = {};
         const ariaRole = node.getAttribute('role') || getImplicitAriaRole(node);
         const ariaLabel = getSnapshotAriaLabel(node, text);
@@ -3500,7 +3712,7 @@
         } catch {}
 
         return {
-          sid, type, text: finalText, attrs,
+          type, text: finalText, attrs,
           aria: {
             role: ariaRole || null,
             label: ariaLabel || null,
@@ -3519,11 +3731,83 @@
         };
       }
 
+      function isVisibleSnapshotCandidate(node) {
+        if (!node || !node.isConnected) return false;
+        try {
+          const style = window.getComputedStyle(node);
+          if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || 1) === 0) {
+            return false;
+          }
+          const rect = node.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        } catch {
+          return false;
+        }
+      }
+
+      function scoreElementEntry(node, entry) {
+        let score = 0;
+        const text = String(entry?.text || '').toLowerCase();
+        const role = String(entry?.aria?.role || entry?.attrs?.role || '').toLowerCase();
+        const tag = String(node?.tagName || '').toLowerCase();
+        const isVisible = isVisibleSnapshotCandidate(node);
+        const rect = (() => {
+          try { return node?.getBoundingClientRect?.() || null; } catch { return null; }
+        })();
+        const inViewport = !!rect && rect.bottom > 0 && rect.right > 0 &&
+          rect.top < (window.innerHeight || document.documentElement.clientHeight) &&
+          rect.left < (window.innerWidth || document.documentElement.clientWidth);
+        const landmark = node?.closest?.('header, nav, footer, aside, [role="navigation"], [role="banner"], [role="contentinfo"]');
+        const duplicatePenalty = Math.max(0, Number(entry?.duplicates || 0) - 1) * 10;
+
+        if (entry?.inModal) score += 1000;
+        if (entry?.isEditable) score += 520;
+        if (entry?.type === 'input') score += 340;
+        if (tag === 'textarea') score += 180;
+        if (tag === 'input') score += 140;
+        if (role === 'textbox' || role === 'searchbox' || role === 'combobox') score += 140;
+        if (text.startsWith('[empty]')) score += 180;
+        if (entry?.currentValue) score += 40;
+        if (entry?.type === 'button') score += 150;
+        if (entry?.type === 'link') score += 80;
+        if (entry?.attrs?.ariaLabel || entry?.aria?.label) score += 60;
+        if (text.includes('search')) score += 55;
+        if (text.includes('reply') || text.includes('compose') || text.includes('message')) score += 35;
+        if (isVisible) score += 140;
+        else score -= 700;
+        if (inViewport) score += 90;
+        if (landmark) score -= 120;
+        if (entry?.isDisabled) score -= 260;
+        if (duplicatePenalty > 0) score -= duplicatePenalty;
+        if (!text || text === '[]') score -= 80;
+
+        return score;
+      }
+
+      function finalizeElementEntry(node, entry) {
+        const sid = `${entry.type.slice(0, 4)}-${counter++}`;
+        try { node.setAttribute('data-enh-sid', sid); } catch {}
+        return {
+          sid,
+          ...entry,
+        };
+      }
+
+      function enqueueCandidate(node, type, text, isModal) {
+        if (!type || !text || rawCandidates.length >= MAX_CANDIDATES) return;
+        const entry = buildElementEntry(node, type, text, isModal);
+        rawCandidates.push({
+          node,
+          entry,
+          score: scoreElementEntry(node, entry),
+        });
+      }
+
       function walkContainer(root, prefix) {
         const SKIP = new Set(['SCRIPT','STYLE','NOSCRIPT','SVG','IFRAME','CANVAS','TEMPLATE']);
 
         function walk(node) {
-          if (elements.length >= MAX_ELEMENTS) return;
+          if (rawCandidates.length >= MAX_CANDIDATES) return;
           if (!node || !node.tagName) return;
           if (SKIP.has(node.tagName)) return;
           if (isEnhancivityOwnedNode(node)) return;
@@ -3532,7 +3816,7 @@
           const text = getElementText(node);
 
           if (type && text) {
-            elements.push(buildElementEntry(node, type, text, prefix === '[MODAL] '));
+            enqueueCandidate(node, type, text, prefix === '[MODAL] ');
           }
 
           // Walk shadow DOM children (Shreddit/Reddit, Salesforce Lightning, etc.)
@@ -3552,13 +3836,13 @@
         }
       }
 
-      // Then scan the rest of the page (remaining budget)
-      if (elements.length < MAX_ELEMENTS) {
+      // Then scan the rest of the page.
+      if (rawCandidates.length < MAX_CANDIDATES) {
         const modalSet = new Set(openModals);
         const SKIP = new Set(['SCRIPT','STYLE','NOSCRIPT','SVG','IFRAME','CANVAS','TEMPLATE']);
 
         function walkPage(node) {
-          if (elements.length >= MAX_ELEMENTS) return;
+          if (rawCandidates.length >= MAX_CANDIDATES) return;
           if (!node || !node.tagName) return;
           if (SKIP.has(node.tagName)) return;
           if (modalSet.has(node)) return;
@@ -3568,7 +3852,7 @@
           const text = getElementText(node);
 
           if (type && text) {
-            elements.push(buildElementEntry(node, type, text, false));
+            enqueueCandidate(node, type, text, false);
           }
 
           // Walk shadow DOM children (Shreddit/Reddit, Salesforce Lightning, etc.)
@@ -3580,6 +3864,19 @@
 
         walkPage(document.body);
       }
+
+      rawCandidates
+        .sort((a, b) => {
+          if (b.score !== a.score) return b.score - a.score;
+          const aText = String(a.entry?.text || '');
+          const bText = String(b.entry?.text || '');
+          if (bText.length !== aText.length) return bText.length - aText.length;
+          return String(a.entry?.type || '').localeCompare(String(b.entry?.type || ''));
+        })
+        .slice(0, MAX_ELEMENTS)
+        .forEach(({ node, entry }) => {
+          elements.push(finalizeElementEntry(node, entry));
+        });
 
       // Also extract visible text — prioritize modal content
       let visibleText;
@@ -3598,6 +3895,7 @@
 
       // Auth gate detection — uses the comprehensive AuthGateDetector
       const authGate = AuthGateDetector.detect();
+      const groundingState = getCurrentGroundingState();
 
       // ── Platform Detection (for SiteMap fingerprinting) ──
       // Detects CMS/platform so one fingerprint can cover millions of sites.
@@ -3635,6 +3933,7 @@
           accountContext: accountContext.activeAccount ? accountContext : null,
           pageType: detectPageType(location.href),
           chatSurface: detectChatSurfaceSignals(location.href),
+          groundingState,
           // SiteMap fingerprinting data
           viewportWidth: window.innerWidth || document.documentElement.clientWidth,
           viewportHeight: window.innerHeight || document.documentElement.clientHeight,
@@ -3656,6 +3955,7 @@
     // text length) — NOT a full snapshot. Used by background.js
     // waitForDomStable() to detect when page stops changing.
     dom_fingerprint() {
+      return { success: true, fingerprint: buildDomFingerprint() };
       const body = document.body;
       if (!body) return { success: true, fingerprint: 'nobody' };
 
@@ -3678,6 +3978,12 @@
       // means the DOM structure hasn't changed between polls
       const fp = `${elCount}:${interactive}:${imgCount}:${textLen}`;
       return { success: true, fingerprint: fp };
+    },
+    grounding_state() {
+      return {
+        success: true,
+        groundingState: getCurrentGroundingState(),
+      };
     },
 
     // ── Precise Element Resolver ─────────────────────────────
@@ -3879,6 +4185,7 @@
       'wait':          'wait',
       'take_snapshot': 'take_snapshot',
       'dom_fingerprint': 'dom_fingerprint',
+      'grounding_state': 'grounding_state',
       'resolve_element': 'resolve_element',
       'press_key':       'press_key',
       'paste_tsv':       'paste_tsv',
