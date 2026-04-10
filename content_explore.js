@@ -920,6 +920,199 @@
     return 'other';
   }
 
+  function collapseChatSignalText(value) {
+    return String(value || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function hashChatSignalText(value) {
+    const text = collapseChatSignalText(value);
+    let hash = 0;
+    for (let i = 0; i < text.length; i++) {
+      hash = ((hash << 5) - hash) + text.charCodeAt(i);
+      hash |= 0;
+    }
+    return String(hash);
+  }
+
+  function isVisibleForChatSignals(el) {
+    if (!el || !el.isConnected) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || 1) === 0) {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 8 && rect.height > 8 && rect.bottom > 0 && rect.top < window.innerHeight;
+  }
+
+  function getChatSignalLabel(el) {
+    if (!el) return '';
+    return collapseChatSignalText([
+      el.innerText || '',
+      el.textContent || '',
+      el.value || '',
+      el.getAttribute?.('aria-label') || '',
+      el.getAttribute?.('title') || '',
+      el.getAttribute?.('placeholder') || '',
+      el.getAttribute?.('name') || '',
+    ].join(' '));
+  }
+
+  function findMainChatComposer() {
+    const selectors = [
+      '[contenteditable="true"]',
+      'textarea',
+      '[role="textbox"]',
+      'input[type="text"]',
+      'input[type="search"]',
+      'input:not([type])',
+    ];
+
+    const candidates = [];
+    for (const el of document.querySelectorAll(selectors.join(','))) {
+      if (!isVisibleForChatSignals(el)) continue;
+      if (el.disabled || el.readOnly) continue;
+
+      const rect = el.getBoundingClientRect();
+      const label = getChatSignalLabel(el).toLowerCase();
+      let score = rect.width * rect.height;
+
+      if (el.matches('[contenteditable="true"]')) score += 600;
+      if (el.matches('textarea')) score += 500;
+      if ((el.getAttribute('role') || '').toLowerCase() === 'textbox') score += 450;
+      if (/(ask|message|chat|prompt|anything)/i.test(label)) score += 700;
+      if (rect.bottom > window.innerHeight * 0.55) score += 250;
+      if (el.closest('form')) score += 150;
+
+      candidates.push({ el, score });
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0]?.el || null;
+  }
+
+  function findChatSubmitControl(composerEl) {
+    const candidates = [];
+    for (const el of document.querySelectorAll('button, [role="button"], input[type="submit"]')) {
+      if (!isVisibleForChatSignals(el)) continue;
+
+      const label = getChatSignalLabel(el).toLowerCase();
+      if (!/(send|submit|ask|run|enter)/i.test(label)) continue;
+
+      let score = 300;
+      if (composerEl) {
+        const rect = el.getBoundingClientRect();
+        const composerRect = composerEl.getBoundingClientRect();
+        score -= Math.min(Math.abs(rect.top - composerRect.top), 800) / 8;
+        score -= Math.min(Math.abs(rect.left - composerRect.right), 800) / 8;
+      }
+
+      candidates.push({ el, score });
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0]?.el || null;
+  }
+
+  function collectChatResponseCandidates(composerEl) {
+    const root = document.querySelector('main, [role="main"]') || document.body;
+    const rootText = collapseChatSignalText(root?.innerText || '');
+    const selectors = 'article, section, div, li, p, [role="article"], [data-message-author-role]';
+    const candidates = [];
+    const seen = new Set();
+
+    for (const el of root.querySelectorAll(selectors)) {
+      if (!isVisibleForChatSignals(el)) continue;
+      if (composerEl && (el === composerEl || el.contains(composerEl) || composerEl.contains(el))) continue;
+      if (el.closest('header, nav, footer, aside, form')) continue;
+      if (el.querySelector('textarea, [contenteditable="true"], [role="textbox"]')) continue;
+
+      const text = collapseChatSignalText(el.innerText || el.textContent || '');
+      if (!text || text.length < 16) continue;
+      if (rootText && text.length > rootText.length * 0.9) continue;
+      if (seen.has(text)) continue;
+      seen.add(text);
+
+      const rect = el.getBoundingClientRect();
+      let score = Math.min(text.length, 3000);
+      if (el.matches('article, [role="article"], [data-message-author-role]')) score += 500;
+      if (composerEl) {
+        const composerRect = composerEl.getBoundingClientRect();
+        if (rect.bottom <= composerRect.top + 40) score += 200;
+        score -= Math.min(Math.abs(composerRect.top - rect.bottom), 1200) / 12;
+      }
+
+      candidates.push({ text, score });
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates.slice(0, 3);
+  }
+
+  function detectChatPendingIndicators() {
+    const selectors = [
+      '[aria-busy="true"]',
+      '[role="progressbar"]',
+      '[role="status"]',
+      '[aria-live]',
+      'button',
+      '[role="button"]',
+    ];
+    const seen = new Set();
+    const matches = [];
+
+    for (const el of document.querySelectorAll(selectors.join(','))) {
+      if (!isVisibleForChatSignals(el)) continue;
+
+      if (el.getAttribute('aria-busy') === 'true' && !seen.has('aria-busy')) {
+        matches.push('aria-busy');
+        seen.add('aria-busy');
+      }
+
+      if ((el.getAttribute('role') || '').toLowerCase() === 'progressbar' && !seen.has('progressbar')) {
+        matches.push('progressbar');
+        seen.add('progressbar');
+      }
+
+      const label = getChatSignalLabel(el).toLowerCase();
+      if (!label) continue;
+      if (!/\b(generating|thinking|responding|analyzing|writing|processing|stop generating|stop response|stop responding)\b/i.test(label)) {
+        continue;
+      }
+
+      const normalized = label.slice(0, 80);
+      if (!seen.has(normalized)) {
+        matches.push(normalized);
+        seen.add(normalized);
+      }
+    }
+
+    return matches.slice(0, 5);
+  }
+
+  function detectChatSurfaceSignals(url) {
+    const composer = findMainChatComposer();
+    const submitControl = composer ? findChatSubmitControl(composer) : null;
+    const responseCandidates = composer ? collectChatResponseCandidates(composer) : [];
+    const responseText = responseCandidates[0]?.text || '';
+    const pendingIndicators = composer ? detectChatPendingIndicators() : [];
+    const hostname = String(new URL(url || location.href).hostname || '').toLowerCase();
+    const isKnownAssistantDomain = /(^|\.)chatgpt\.com$|(^|\.)claude\.ai$|(^|\.)gemini\.google\.com$/.test(hostname);
+
+    return {
+      isKnownAssistantDomain,
+      composerPresent: !!composer,
+      submitControlPresent: !!submitControl,
+      looksLikeChatSurface: !!composer && (isKnownAssistantDomain || !!submitControl || responseCandidates.length > 0),
+      pendingGeneration: pendingIndicators.length > 0,
+      pendingIndicators,
+      responsePresent: !!responseText,
+      responseText: responseText.slice(0, 4000),
+      responseChars: responseText.length,
+      responseFingerprint: responseText ? hashChatSignalText(responseText) : null,
+      threadCandidateCount: responseCandidates.length,
+    };
+  }
+
   // ── Exploration Actions ─────────────────────────────────────
 
   const EXPLORE_ACTIONS = {
@@ -3441,6 +3634,7 @@
           } : null,
           accountContext: accountContext.activeAccount ? accountContext : null,
           pageType: detectPageType(location.href),
+          chatSurface: detectChatSurfaceSignals(location.href),
           // SiteMap fingerprinting data
           viewportWidth: window.innerWidth || document.documentElement.clientWidth,
           viewportHeight: window.innerHeight || document.documentElement.clientHeight,

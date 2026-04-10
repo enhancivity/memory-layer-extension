@@ -3,7 +3,9 @@
 // VERSION MARKER: If you see this in service worker console, the latest code is loaded.
 console.log('[BG] ===== BACKGROUND v4.2 (variable-by-default) LOADED =====');
 importScripts('shared_site_registry.js');
+importScripts('explore_completion_utils.js');
 const SiteGrounding = globalThis.EnhancivitySiteRegistry;
+const ExploreCompletionUtils = globalThis.EnhancivityExploreCompletionUtils;
 // Responsibilities:
 //   1. Auth (email/password + Google OAuth)
 //   2. 3-Tier Memory caching (30-min TTL)
@@ -2438,6 +2440,121 @@ function simpleHash(str) {
   return hash;
 }
 
+const CHAT_COMPLETION_MAX_WAIT_MS = 20000;
+const CHAT_COMPLETION_POLL_INTERVAL_MS = 1200;
+const CHAT_COMPLETION_STABLE_READS = 2;
+
+function getRecentSubmittedChatText(stepLog = [], currentAction = null) {
+  const normalizeSubmitted = ExploreCompletionUtils?.normalizeSubmittedChatText;
+
+  if (typeof normalizeSubmitted === 'function' && currentAction?.type === 'type_text') {
+    const direct = normalizeSubmitted(currentAction.value || '');
+    if (direct) return direct;
+  }
+
+  for (let i = stepLog.length - 1; i >= 0 && i >= stepLog.length - 4; i--) {
+    const candidate = stepLog[i]?.action;
+    if (!candidate || candidate.type !== 'type_text') continue;
+    const normalized = typeof normalizeSubmitted === 'function'
+      ? normalizeSubmitted(candidate.value || '')
+      : String(candidate.value || '').trim();
+    if (normalized) return normalized;
+  }
+
+  return '';
+}
+
+async function waitForChatAnswerCompletion({ tabId, goal, preActionSnapshot, action, stepLog }) {
+  if (!ExploreCompletionUtils?.shouldWatchForChatCompletion?.({ goal, snapshot: preActionSnapshot, action })) {
+    return null;
+  }
+
+  const submittedText = getRecentSubmittedChatText(stepLog, action);
+  const deadline = Date.now() + CHAT_COMPLETION_MAX_WAIT_MS;
+  let lastFingerprint = null;
+  let stableReads = 0;
+
+  console.log('[Explore] Watching for chatbot answer completion...');
+
+  while (Date.now() < deadline) {
+    let snapshot;
+    try {
+      snapshot = await takePageSnapshot(tabId);
+    } catch (err) {
+      console.warn('[Explore] Chat completion watch failed while snapshotting:', err.message);
+      return null;
+    }
+
+    if (snapshot?._tabClosed) return null;
+
+    const completion = ExploreCompletionUtils?.detectChatbotCompletion?.({
+      goal,
+      preActionSnapshot,
+      postActionSnapshot: snapshot,
+      submittedText,
+      lastAction: action,
+    });
+
+    if (!completion?.complete) {
+      lastFingerprint = completion?.responseFingerprint || null;
+      stableReads = 0;
+      await new Promise(r => setTimeout(r, CHAT_COMPLETION_POLL_INTERVAL_MS));
+      continue;
+    }
+
+    const fingerprint = completion.responseFingerprint || String(simpleHash(completion.goalResult || snapshot.mainContent || ''));
+    if (fingerprint && fingerprint === lastFingerprint) {
+      stableReads += 1;
+    } else {
+      lastFingerprint = fingerprint;
+      stableReads = 0;
+    }
+
+    if (stableReads >= CHAT_COMPLETION_STABLE_READS) {
+      console.log('[Explore] Chatbot answer completion detected with stable visible evidence.');
+      return { ...completion, snapshot };
+    }
+
+    await new Promise(r => setTimeout(r, CHAT_COMPLETION_POLL_INTERVAL_MS));
+  }
+
+  console.warn('[Explore] Chatbot answer completion watch timed out; falling back to normal explore loop.');
+  return null;
+}
+
+function observationShowsCompletedChatAnswer({ goal, observation, stepLog, snapshot }) {
+  const text = String(observation || '');
+  if (!text) return false;
+
+  const lower = text.toLowerCase();
+  if (/\b(generating answer|stop generating|stop response|stop responding|thinking|responding)\b/i.test(lower)) {
+    return false;
+  }
+
+  const submittedText = getRecentSubmittedChatText(stepLog);
+  const looksLikeChatSurface = !!(
+    ExploreCompletionUtils?.looksLikeChatSurfaceSnapshot?.(snapshot, goal) ||
+    snapshot?.chatSurface?.composerPresent
+  );
+
+  if (!looksLikeChatSurface && !/\b(chatbot|assistant|gemini|chatgpt|claude)\b/i.test(`${goal || ''} ${text}`)) {
+    return false;
+  }
+
+  const hasAssistantAnswer = /\bassistant\b/i.test(lower);
+  if (!hasAssistantAnswer) return false;
+
+  if (!submittedText) {
+    return lower.length > 80;
+  }
+
+  if (!lower.includes(submittedText.toLowerCase())) {
+    return false;
+  }
+
+  return lower.length > (submittedText.length + 20);
+}
+
 async function runParallelExplore(parallelPlan, userPrompt, token) {
   const startedAt = Date.now();
   let creditsUsed = 0;
@@ -3375,6 +3492,13 @@ function generateCheckpoint(stepLog, goal) {
 // NEVER force-stops — only hints to the AI. No false-positive risk.
 function detectGoalCompletionSignals(goal, preActionSnapshot, postActionSnapshot, lastAction) {
   if (!postActionSnapshot || !lastAction) return null;
+  const chatHint = ExploreCompletionUtils?.buildChatCompletionHint?.({
+    goal,
+    preActionSnapshot,
+    postActionSnapshot,
+    lastAction,
+  });
+  if (chatHint) return chatHint;
   const signals = [];
 
   const postUrl = (postActionSnapshot.url || '').toLowerCase();
@@ -3455,6 +3579,17 @@ function detectGoalCompletionSignals(goal, preActionSnapshot, postActionSnapshot
 function phaseContainsCompletionEvidence(stepLog, goal) {
   if (!stepLog || stepLog.length === 0) return false;
   const goalLower = (goal || '').toLowerCase();
+
+  const chatObservationFound = stepLog.some((entry, index) => {
+    if (!entry?.observation || entry?.result?.success === false) return false;
+    return observationShowsCompletedChatAnswer({
+      goal,
+      observation: entry.observation,
+      stepLog: stepLog.slice(0, index + 1),
+      snapshot: null,
+    });
+  });
+  if (chatObservationFound) return true;
 
   // Check observations for success language
   const successKeywords = [
@@ -5654,6 +5789,15 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
         consecutiveScrapeDecisions = 0;
       }
       if (consecutiveScrapeDecisions >= 3) {
+        if (!isStructuredMode && phaseContainsCompletionEvidence(stepLog, goal)) {
+          console.log(`[Explore] Step ${step}: SCRAPE_LOOP resolved by visible completion evidence â€” stopping successfully.`);
+          consecutiveScrapeDecisions = 0;
+          decision.isGoalComplete = true;
+          decision.goalResult = stepLog
+            .filter((entry) => entry?.observation && entry?.result?.success)
+            .map((entry) => entry.observation)
+            .join('\n') || 'A completed chatbot answer is visible on the page.';
+        } else {
         console.warn(`[Explore] Step ${step}: SCRAPE_LOOP — AI requested scrape_page ${consecutiveScrapeDecisions}× in a row. Stopping phase.`);
         await hudUpdate(currentTabId, `explore-${step}`, 'error', 'Stuck re-scanning — stopping');
         stepLog.push({
@@ -5666,6 +5810,7 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
         // which prevents auto-continuation into additional phases.
         consecutiveFailures = 5;
         break;
+        }
       }
 
       // ── STALE SID GUARD: Verify target element exists in current snapshot ──
@@ -5780,6 +5925,34 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
       if (decision.nextAction?.type === 'navigate' && !dataBuffer && snapshot?.mainContent?.trim()) {
         dataBuffer = `[Pre-switch capture from: ${snapshot.url || 'current page'}]\n${snapshot.mainContent}`.slice(0, DATA_BUFFER_MAX);
         console.log(`[Explore] Step ${step}: Pre-switch capture — ${dataBuffer.length} chars from ${snapshot.url || 'current page'}`);
+      }
+
+      if (decision.isGoalComplete) {
+        await hudUpdate(currentTabId, `explore-${step}`, 'success', 'Goal achieved!');
+        await updateExplorationProgress(step, maxSteps, 'Goal achieved!', 'complete');
+
+        cleanupLoop();
+
+        const exploreGoalResult = decision.goalResult || 'Exploration complete.';
+        if (exploreGoalResult.length >= 20) {
+          fetch(`${API_BASE}/api/memory/signal`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({
+              signalType: 'explore_completion',
+              data: { goalResult: exploreGoalResult, userPrompt: originalPrompt || goal },
+            }),
+          }).catch(err => console.warn('[Explore] Completion harvest signal failed:', err.message));
+        }
+
+        return finishExploration({
+          success: true,
+          goalResult: exploreGoalResult,
+          stepsUsed: step,
+          creditsUsed,
+          stepLog,
+          ...(isStructuredMode && structuredSteps ? { structuredData } : {}),
+        });
       }
 
       const actionDesc = decision.nextAction.description || decision.nextAction.type || 'Action';
@@ -5949,6 +6122,19 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
         // ── POST-CLICK DOM CHANGE: Wait for page to respond before snapshotting ──
         // If the click caused full navigation, waitForTabReady above already handled it.
         // For in-page responses (CSS spinner → content loads), poll until fingerprint shifts.
+        if (!isStructuredMode && decision.nextAction?.type === 'scrape_page' &&
+            observationShowsCompletedChatAnswer({
+              goal,
+              observation: actionResult.observation,
+              stepLog,
+              snapshot,
+            })) {
+          decision.isGoalComplete = true;
+          decision.goalResult = actionResult.observation;
+          stepLog._completionHint = 'A completed chatbot answer is already visible in the page observation.';
+          console.log(`[Explore] Step ${step}: machine-stopping from scrape_page observation of completed chatbot answer.`);
+        }
+
         if (preClickFingerprint && !clickCausedNavigation) {
           await waitForDomChange(currentTabId, preClickFingerprint);
         }
@@ -5957,7 +6143,47 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
         // Takes a quick post-action snapshot and checks for completion signals.
         // The hint is passed to the next AI step call (Layer 1 STOP CHECK amplifies it).
         try {
-          const postActionSnapshot = await takePageSnapshot(currentTabId);
+          let postActionSnapshot = await takePageSnapshot(currentTabId);
+          let machineCompletion = null;
+          if (!isStructuredMode) {
+            machineCompletion = await waitForChatAnswerCompletion({
+              tabId: currentTabId,
+              goal,
+              preActionSnapshot,
+              action: decision.nextAction,
+              stepLog,
+            });
+            if (machineCompletion?.snapshot) {
+              postActionSnapshot = machineCompletion.snapshot;
+            }
+          }
+          if (!isStructuredMode && !machineCompletion) {
+            const fallbackChatCompletion = ExploreCompletionUtils?.detectChatbotCompletion?.({
+              goal,
+              preActionSnapshot,
+              postActionSnapshot,
+              submittedText: getRecentSubmittedChatText(stepLog, decision.nextAction),
+              lastAction: decision.nextAction,
+            });
+            if (fallbackChatCompletion?.complete) {
+              machineCompletion = fallbackChatCompletion;
+            }
+          }
+          if (!isStructuredMode && !machineCompletion && decision.nextAction?.type === 'scrape_page' && actionResult.observation) {
+            const observationCompletion = ExploreCompletionUtils?.detectChatbotCompletion?.({
+              goal,
+              preActionSnapshot: snapshot,
+              postActionSnapshot: {
+                ...(postActionSnapshot || {}),
+                mainContent: actionResult.observation,
+              },
+              submittedText: getRecentSubmittedChatText(stepLog, decision.nextAction),
+              lastAction: decision.nextAction,
+            });
+            if (observationCompletion?.complete) {
+              machineCompletion = observationCompletion;
+            }
+          }
           if (isStructuredMode && structuredSteps) {
             const inferredStructuredOutput = inferStructuredOutputsFromPageState(structuredSteps[currentStepIndex], postActionSnapshot);
             if (Object.keys(inferredStructuredOutput).length > 0) {
@@ -5965,13 +6191,20 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
               console.log(`[Explore] Step ${step}: inferred structured outputs from page state — keys: [${Object.keys(inferredStructuredOutput).join(', ')}]`);
             }
           }
-          const hint = isStructuredMode ? null : detectGoalCompletionSignals(goal, preActionSnapshot, postActionSnapshot, decision.nextAction);
+          const hint = isStructuredMode
+            ? null
+            : (machineCompletion?.hint || detectGoalCompletionSignals(goal, preActionSnapshot, postActionSnapshot, decision.nextAction));
           if (hint) {
             // Store hint — it will be sent with the next explore-step API call
             stepLog._completionHint = hint;
             console.log(`[Explore] Step ${step}: COMPLETION HINT detected: ${hint}`);
           } else {
             stepLog._completionHint = null;
+          }
+          if (machineCompletion?.complete) {
+            decision.isGoalComplete = true;
+            decision.goalResult = machineCompletion.goalResult || decision.goalResult;
+            console.log(`[Explore] Step ${step}: machine-stopping on completed chatbot answer (${(machineCompletion.evidence || []).join(', ')})`);
           }
         } catch (hintErr) {
           console.warn('[Explore] Completion hint check failed (non-blocking):', hintErr.message);
@@ -6030,6 +6263,33 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
               body: JSON.stringify({ siteActionId: siteActionMatch.id, success: true }),
             }).catch(() => {});
           } catch {}
+        }
+        if (decision.isGoalComplete) {
+          await hudUpdate(currentTabId, `explore-${step}`, 'success', 'Goal achieved!');
+          await updateExplorationProgress(step, maxSteps, 'Goal achieved!', 'complete');
+
+          cleanupLoop();
+
+          const exploreGoalResult = decision.goalResult || 'Exploration complete.';
+          if (exploreGoalResult.length >= 20) {
+            fetch(`${API_BASE}/api/memory/signal`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+              body: JSON.stringify({
+                signalType: 'explore_completion',
+                data: { goalResult: exploreGoalResult, userPrompt: originalPrompt || goal },
+              }),
+            }).catch(err => console.warn('[Explore] Completion harvest signal failed:', err.message));
+          }
+
+          return finishExploration({
+            success: true,
+            goalResult: exploreGoalResult,
+            stepsUsed: step,
+            creditsUsed,
+            stepLog,
+            ...(isStructuredMode && structuredSteps ? { structuredData } : {}),
+          });
         }
       } else {
         consecutiveFailures++;
