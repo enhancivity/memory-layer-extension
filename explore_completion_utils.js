@@ -50,6 +50,8 @@
 
   function looksLikeChatSurfaceSnapshot(snapshot, goal) {
     const chat = snapshot?.chatSurface || {};
+    const chatGoal = goalMentionsChatbot(goal);
+    const knownAssistantDomain = !!(chat.isKnownAssistantDomain || isKnownChatbotDomain(snapshot?.url || ''));
     if (!chat || !chat.composerPresent) {
       const semanticElements = Array.isArray(snapshot?.semanticElements) ? snapshot.semanticElements : [];
       const semanticHasTextbox = semanticElements.some((element) => {
@@ -65,20 +67,16 @@
       });
       const mainContent = normalizeText(snapshot?.mainContent || '');
       return !!(
-        (goalMentionsChatbot(goal) || isKnownChatbotDomain(snapshot?.url || '')) &&
+        (chatGoal || knownAssistantDomain) &&
         (semanticHasTextbox || mainContent.includes('assistant'))
       );
     }
 
     if (chat.looksLikeChatSurface) {
-      return !!chat.looksLikeChatSurface;
+      return !!(knownAssistantDomain || chatGoal);
     }
 
-    return !!(
-      chat.isKnownAssistantDomain ||
-      goalMentionsChatbot(goal) ||
-      chat.submitControlPresent
-    );
+    return !!(knownAssistantDomain || chatGoal);
   }
 
   function isChatSubmissionAction(action) {
