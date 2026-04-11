@@ -31,6 +31,7 @@ const STAGE_LABELS = {
   STAGE_PARSING:   'Validating response...',
   STAGE_EXECUTION: 'Executing action...',
 };
+const MIN_SUBMIT_LOADING_MS = 200;
 
 // ── State ────────────────────────────────────────────────────
 
@@ -64,12 +65,76 @@ const loadingBar   = $('#loading-bar');
 const resultsArea  = $('#results-area');
 const mainError    = $('#main-error');
 const promptInput  = $('#prompt-input');
+const voiceBtn     = $('#voice-btn');
 const submitBtn    = $('#submit-btn');
 const memoryInd    = $('#memory-indicator');
 const settingsBtn  = $('#settings-btn');
 const byokBadge    = $('#byok-badge');
 const signOutBtn   = $('#sign-out-btn');
 const newChatBtn   = $('#new-chat-btn');
+let voiceInputController = null;
+
+function setComposerMessage(message, tone = 'error') {
+  if (!mainError) return;
+  if (!message) {
+    mainError.textContent = '';
+    delete mainError.dataset.tone;
+    return;
+  }
+  mainError.textContent = message;
+  if (tone === 'info') {
+    mainError.dataset.tone = 'info';
+  } else {
+    delete mainError.dataset.tone;
+  }
+}
+
+function syncPromptComposer() {
+  const hasText = promptInput.value.trim().length > 0;
+  submitBtn.disabled = !hasText;
+  submitBtn.classList.toggle('active', hasText);
+  promptInput.style.height = 'auto';
+  promptInput.style.height = promptInput.scrollHeight + 'px';
+}
+
+function initVoiceInput() {
+  if (!voiceBtn) return;
+
+  if (!globalThis.EnhancivityVoiceInput?.createController) {
+    voiceBtn.disabled = true;
+    voiceBtn.dataset.voiceState = 'unsupported';
+    voiceBtn.setAttribute('aria-label', 'Voice input unavailable');
+    voiceBtn.title = 'Voice input is unavailable in this browser.';
+    return;
+  }
+
+  voiceInputController?.destroy?.();
+  voiceInputController = globalThis.EnhancivityVoiceInput.createController({
+    button: voiceBtn,
+    input: promptInput,
+    useCaptureWindow: false,
+    onError(message) {
+      setComposerMessage(message, 'error');
+    },
+    onStateChange({ state }) {
+      if (state === 'requesting') {
+        setComposerMessage('Chrome is requesting microphone access. If you do not see a prompt, check the browser toolbar.', 'info');
+        return;
+      }
+      if (state === 'listening') {
+        setComposerMessage('Listening... speak now.', 'info');
+        return;
+      }
+      if (state === 'processing') {
+        setComposerMessage('Transcribing your voice into the prompt...', 'info');
+        return;
+      }
+      if (mainError?.dataset?.tone === 'info') {
+        setComposerMessage('');
+      }
+    },
+  });
+}
 
 // ── Truncation helper ────────────────────────────────────────
 
@@ -327,6 +392,14 @@ function getReplayActivityLabel(progress) {
   return `${prefix}${main}`;
 }
 
+function waitForMinimumSubmitLoading(startedAt, minimumMs = MIN_SUBMIT_LOADING_MS) {
+  const remainingMs = minimumMs - (Date.now() - startedAt);
+  if (remainingMs <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    setTimeout(resolve, remainingMs);
+  });
+}
+
 function syncLoadingBar() {
   const liveProgress = agentProgressState?.active ? agentProgressState : replayActivityState;
   const shouldShow = primaryLoadingActive || liveProgress?.active;
@@ -524,6 +597,8 @@ async function initMainView() {
     consumePendingDelegation(pendingDelegation);
   } catch { /* non-critical */ }
 
+  initVoiceInput();
+  syncPromptComposer();
   promptInput.focus();
 }
 
@@ -543,8 +618,7 @@ function consumePendingDelegation(delegation) {
   if (tags && tags.length) parts.push(`Tags: ${Array.isArray(tags) ? tags.join(', ') : tags}`);
   parts.push('Please help me complete this.');
   promptInput.value = parts.join(', ');
-  submitBtn.disabled = false;
-  submitBtn.classList.add('active');
+  syncPromptComposer();
   if (greeting) greeting.style.display = 'none';
   promptInput.focus();
   console.log('[Panel] Consumed pending delegation:', taskTitle);
@@ -602,16 +676,13 @@ promptInput.addEventListener('keydown', (e) => {
 // ── Submit & Process ─────────────────────────────────────────
 
 promptInput.addEventListener('input', () => {
-  const hasText = promptInput.value.trim().length > 0;
-  submitBtn.disabled = !hasText;
-  submitBtn.classList.toggle('active', hasText);
-  promptInput.style.height = 'auto';
-  promptInput.style.height = promptInput.scrollHeight + 'px';
+  syncPromptComposer();
 });
 
 submitBtn.addEventListener('click', () => handleSubmit());
 
 async function handleSubmit() {
+  voiceInputController?.stop?.({ suppressSync: true });
   const userPrompt = promptInput.value.trim();
   if (!userPrompt) return;
   const runId = beginMissionRun();
@@ -630,11 +701,10 @@ async function handleSubmit() {
   saveConversation();
 
   promptInput.value = '';
-  promptInput.style.height = 'auto';
-  submitBtn.disabled = true;
-  submitBtn.classList.remove('active');
+  syncPromptComposer();
 
   setLoading(true);
+  const loadingStartedAt = Date.now();
 
   // STAGE 1: Tab Triage
   setStage('STAGE_TRIAGE');
@@ -658,6 +728,7 @@ async function handleSubmit() {
   if (!isMissionRunActive(runId) || isSilentMissionStop(res)) return;
 
   // STAGE 3: Parse & Validate
+  await waitForMinimumSubmitLoading(loadingStartedAt);
   setStage('STAGE_PARSING');
   setLoading(false);
 
@@ -4009,6 +4080,7 @@ settingsBtn?.addEventListener('click', () => {
 $('#settings-back-btn')?.addEventListener('click', () => showView('#main-view'));
 
 newChatBtn?.addEventListener('click', async () => {
+  voiceInputController?.stop?.({ suppressSync: true });
   await cancelActiveMissionUi();
   const activeThreadConversationKey = threadConvKey();
   conversationMessages = [];
@@ -4022,10 +4094,13 @@ newChatBtn?.addEventListener('click', async () => {
   if (activeThreadConversationKey) {
     try { await chrome.storage.session.remove(activeThreadConversationKey); } catch {}
   }
+  promptInput.value = '';
+  syncPromptComposer();
   promptInput.focus();
 });
 
 signOutBtn?.addEventListener('click', async () => {
+  voiceInputController?.stop?.({ suppressSync: true });
   await chrome.storage.local.clear();
   conversationMessages = [];
   showView('#auth-view');
@@ -4052,8 +4127,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!parts.length) parts.push('Please help me complete this task.');
 
     promptInput.value = parts.join('. ');
-    submitBtn.disabled = false;
-    submitBtn.classList.add('active');
+    syncPromptComposer();
     if (greeting) greeting.style.display = 'none';
     promptInput.focus();
 
@@ -4069,8 +4143,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!actionIntent) { sendResponse({ ok: false }); return true; }
     showView('#main-view');
     promptInput.value = actionIntent;
-    submitBtn.disabled = false;
-    submitBtn.classList.add('active');
+    syncPromptComposer();
     if (greeting) greeting.style.display = 'none';
     handleSubmit();
     sendResponse({ ok: true });

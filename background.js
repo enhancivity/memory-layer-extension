@@ -8139,6 +8139,84 @@ async function handleMessage(request, sender) {
     return { success: true, ok: relayed };
   }
 
+  if (request.type === 'voice_transcribe_audio') {
+    const audioBase64 = String(request?.data?.audioBase64 || '').trim();
+    if (!audioBase64) {
+      return { success: false, errorCode: 'invalid-request', error: 'Missing voice recording data.' };
+    }
+
+    const { token } = await chrome.storage.local.get(['token']);
+    if (!token) {
+      return {
+        success: false,
+        errorCode: 'unauthenticated',
+        error: 'You need to sign in again before using voice input.',
+      };
+    }
+
+    let response;
+    try {
+      response = await fetch(`${API_BASE}/api/voice/transcribe`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          audioBase64,
+          mimeType: String(request?.data?.mimeType || 'audio/webm'),
+          language: String(request?.data?.language || 'en'),
+        }),
+      });
+    } catch {
+      return {
+        success: false,
+        errorCode: 'network',
+        error: 'Enhancivity could not reach the transcription API.',
+      };
+    }
+
+    let payload = {};
+    try {
+      payload = await response.json();
+    } catch {}
+
+    if (response.status === 401) {
+      return {
+        success: false,
+        errorCode: 'unauthenticated',
+        error: payload?.error || 'You need to sign in again before using voice input.',
+      };
+    }
+
+    if (response.status === 413) {
+      return {
+        success: false,
+        errorCode: 'too-large',
+        error: payload?.error || 'The recording was too large.',
+      };
+    }
+
+    if (!response.ok) {
+      return {
+        success: false,
+        errorCode: 'transcription-failed',
+        error: payload?.error || 'The transcription service rejected the recording.',
+      };
+    }
+
+    const transcript = String(payload?.transcript || '').trim();
+    if (!transcript) {
+      return {
+        success: false,
+        errorCode: 'no-speech',
+        error: 'The transcription came back empty.',
+      };
+    }
+
+    return { success: true, transcript };
+  }
+
   // ── CDP INSERT TEXT: Universal text insertion via Chrome DevTools Protocol ──
   // Used as Tier 3 fallback when DOM-based methods (execCommand, ClipboardEvent)
   // fail on canvas-based editors (Word Online, Google Docs) or heavily sandboxed

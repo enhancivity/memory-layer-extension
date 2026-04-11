@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Enhancivity Voice Recorder</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      background:
+        radial-gradient(circle at top, rgba(99, 102, 241, 0.16), transparent 42%),
+        linear-gradient(180deg, #08080a, #101018);
+      color: #ededef;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+    }
+
+    .panel {
+      width: min(460px, 100%);
+      background: rgba(12, 12, 18, 0.92);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 20px;
+      padding: 28px 24px;
+      box-shadow: 0 20px 80px rgba(0, 0, 0, 0.45);
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 14px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #a5b4fc;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #6366f1;
+      box-shadow: 0 0 10px rgba(99, 102, 241, 0.6);
+    }
+
+    h1 {
+      margin: 0 0 10px;
+      font-size: 28px;
+      line-height: 1.1;
+    }
+
+    p {
+      margin: 0;
+      color: #b6b8c9;
+      line-height: 1.6;
+      font-size: 15px;
+    }
+
+    .status {
+      margin-top: 20px;
+      padding: 14px 16px;
+      border-radius: 14px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .status strong {
+      display: block;
+      color: #ededef;
+      margin-bottom: 6px;
+      font-size: 15px;
+    }
+
+    .status.info strong { color: #c7d2fe; }
+    .status.success strong { color: #86efac; }
+    .status.error strong { color: #fca5a5; }
+
+    .transcript {
+      margin-top: 16px;
+      padding: 14px 16px;
+      border-radius: 14px;
+      background: rgba(99, 102, 241, 0.08);
+      border: 1px solid rgba(99, 102, 241, 0.16);
+    }
+
+    .transcript strong {
+      display: block;
+      margin-bottom: 6px;
+      color: #c7d2fe;
+      font-size: 15px;
+    }
+
+    .actions {
+      display: flex;
+      gap: 10px;
+      margin-top: 18px;
+    }
+
+    button {
+      border: none;
+      border-radius: 999px;
+      padding: 11px 18px;
+      font: inherit;
+      cursor: pointer;
+      transition: transform 0.18s ease, opacity 0.18s ease, background 0.18s ease;
+    }
+
+    button:hover { transform: translateY(-1px); }
+    button:disabled {
+      cursor: wait;
+      opacity: 0.7;
+      transform: none;
+    }
+
+    #request-btn {
+      background: #6366f1;
+      color: #fff;
+      font-weight: 700;
+    }
+
+    #close-btn {
+      background: rgba(255, 255, 255, 0.06);
+      color: #d4d4dd;
+    }
+  </style>
+</head>
+<body>
+  <main class="panel">
+    <div class="eyebrow">
+      <span class="dot"></span>
+      Enhancivity Voice
+    </div>
+    <h1>Speak to Enhancivity</h1>
+    <p>The first time Chrome may ask for microphone access in this window. After that, just speak your prompt here and Enhancivity will transcribe it back into the chat automatically.</p>
+
+    <section id="status" class="status info" aria-live="polite">
+      <strong id="status-title">Requesting microphone access...</strong>
+      <p id="status-detail">If Chrome asks for microphone access, approve it here. Recording starts automatically once the mic is ready.</p>
+    </section>
+
+    <section id="transcript" class="transcript" hidden>
+      <strong>Recorder status</strong>
+      <p id="transcript-text">Listening for your prompt...</p>
+    </section>
+
+    <div class="actions">
+      <button id="request-btn" type="button">Stop &amp; transcribe</button>
+      <button id="close-btn" type="button">Cancel</button>
+    </div>
+  </main>
+
+  <script src="voice_permission.js"></script>
+</body>
+</html>

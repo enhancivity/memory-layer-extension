@@ -410,6 +410,45 @@ h2 {
 .send-btn:disabled { cursor: default; }
 .send-btn:disabled:not(.active) { opacity: 0.3; }
 
+.voice-btn {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.04);
+  color: #6b6b76;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.2s ease;
+}
+.voice-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #c0c0cc;
+}
+.voice-btn.recording {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+  box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.2), 0 0 16px rgba(239, 68, 68, 0.16);
+  animation: voicePulse 1.4s ease-in-out infinite;
+}
+.voice-btn.requesting {
+  background: rgba(99, 102, 241, 0.18);
+  color: #a5b4fc;
+  box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.2), 0 0 16px rgba(99, 102, 241, 0.16);
+}
+.voice-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.3;
+}
+
+@keyframes voicePulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.06); }
+}
+
 /* ── Buttons ──────────────────────────────────────────────── */
 .btn {
   display: inline-flex;
@@ -456,6 +495,9 @@ h2 {
   text-align: center;
   line-height: 1.4;
   padding: 8px 0;
+}
+.error-message[data-tone="info"] {
+  color: #a5b4fc;
 }
 
 .success-message {
