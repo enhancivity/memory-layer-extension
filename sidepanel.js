@@ -10,6 +10,7 @@
 // ── Constants ────────────────────────────────────────────────
 
 const PIPELINE_TIMEOUT_MS = 300000; // 5 minutes — chains span multiple sites and need time
+const PROCESS_REQUEST_TIMEOUT_MS = 20_000;
 
 const PLACEHOLDERS = {
   gmail:   'Analyze this email...',
@@ -724,7 +725,7 @@ async function handleSubmit() {
     availableTabs,
     conversationHistory: conversationMessages.slice(-10).map(m => ({ role: m.role, content: m.content })),
     threadId: activeThreadId,
-  });
+  }, PROCESS_REQUEST_TIMEOUT_MS);
   if (!isMissionRunActive(runId) || isSilentMissionStop(res)) return;
 
   // STAGE 3: Parse & Validate
@@ -3117,7 +3118,7 @@ function showError(msg) {
     '[SEND_FAILED]': 'Extension communication failed before it reached the service worker. Reload the extension and try again.',
     '[EXTENSION_ERROR]': 'Extension communication failed. Reload the extension and try again.',
     '[SERVER_ERROR]': 'Server error \u2014 try again or check if the backend is running.',
-    '[BACKEND_DOWN]': 'Backend server is down (5xx). Check if the server is running.',
+    '[BACKEND_DOWN]': 'Something went wrong on the server. Try again in a moment.',
     '[AUTH_ERROR]': 'Authentication failed. Please sign out and sign back in.',
     '[AUTH_REQUIRED]': 'Your session expired. Sign in again and retry.',
     '[AUTH_SERVICE_UNAVAILABLE]': 'Sign-in is temporarily unavailable. Check the backend service and try again.',

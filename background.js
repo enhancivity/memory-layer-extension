@@ -20,6 +20,7 @@ const ExploreCompletionUtils = globalThis.EnhancivityExploreCompletionUtils;
 // Toggle for deployment: 'https://service.enhancivity.com' for production, 'http://localhost:3001' for local dev
 const API_BASE = 'http://localhost:3001';
 const MEMORY_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const PROCESS_REQUEST_FETCH_TIMEOUT_MS = 20_000;
 
 // Allow content scripts to access chrome.storage.session (required for conversation persistence + exploration recovery)
 chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' });
@@ -503,6 +504,17 @@ function decodeJwt(token) {
   }
 }
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = PROCESS_REQUEST_FETCH_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 // --- Memory Management ---
 
 async function refreshMemory(token) {
@@ -511,11 +523,11 @@ async function refreshMemory(token) {
   if (!userId) return;
 
   try {
-    let res = await fetch(`${API_BASE}/api/agent/runtime-memory`, {
+    let res = await fetchWithTimeout(`${API_BASE}/api/agent/runtime-memory`, {
       headers: { Authorization: `Bearer ${token}` }
     });
     if (!res.ok) {
-      res = await fetch(`${API_BASE}/api/teach-agent/${userId}`, {
+      res = await fetchWithTimeout(`${API_BASE}/api/teach-agent/${userId}`, {
         headers: { Authorization: `Bearer ${token}` }
       });
     }
@@ -572,7 +584,7 @@ async function ensureAgentThread(token, existingThreadId, userPrompt) {
   if (!token) return null;
 
   try {
-    const res = await fetch(`${API_BASE}/api/agent/thread/start`, {
+    const res = await fetchWithTimeout(`${API_BASE}/api/agent/thread/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({
@@ -8878,7 +8890,7 @@ async function handleMessage(request, sender) {
         !shouldSkipRecipeReplay) try {
       const siteDomain = _siteDomainForGuard;
       if (siteDomain && userPrompt) {
-        const recipeRes = await fetch(
+        const recipeRes = await fetchWithTimeout(
           `${API_BASE}/api/recipes/match?siteDomain=${encodeURIComponent(siteDomain)}&task=${encodeURIComponent(userPrompt)}`,
           { headers: { Authorization: `Bearer ${token}` } }
         );
@@ -10553,12 +10565,19 @@ async function handleMessage(request, sender) {
     const byokConfig = await getByokConfig();
     let res;
     try {
-      res = await fetch(`${API_BASE}/api/agent/process`, {
+      res = await fetchWithTimeout(`${API_BASE}/api/agent/process`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ userPrompt: promptForAgent, pageContext: { ...pageContext, siteHint: effectiveSiteHint || null }, userMemory, conversationHistory: conversationHistory || [], threadId: activeThreadId || null, ...byokPayload(byokConfig) })
+        body: JSON.stringify({ userPrompt: promptForAgent, pageContext: { ...pageContext, siteHint: effectiveSiteHint || null }, userMemory, conversationHistory: conversationHistory || [], threadId: activeThreadId || null, ...byokPayload(byokConfig) }),
       });
     } catch (fetchErr) {
+      if (fetchErr?.name === 'AbortError') {
+        return {
+          success: false,
+          errorType: 'BACKEND_TIMEOUT',
+          error: 'The server took too long to respond. Please try again.',
+        };
+      }
       return { success: false, errorType: 'NETWORK_ERROR', error: `Cannot reach server: ${fetchErr.message}` };
     }
 
