@@ -3995,6 +3995,33 @@ async function executeExploreActionWithHistory(tabId, action, token, step = null
   return actionResult;
 }
 
+function deriveExplorationErrorType(result = {}) {
+  if (result?.errorType) return result.errorType;
+
+  const stepLog = Array.isArray(result?.stepLog) ? result.stepLog : [];
+  for (let index = stepLog.length - 1; index >= 0; index -= 1) {
+    const failureReason = stepLog[index]?.result?.failureReason;
+    if (failureReason && failureReason !== 'ACTION_FAILED') {
+      return failureReason;
+    }
+  }
+
+  const errorText = String(result?.error || result?.goalResult || '').toLowerCase();
+  if (errorText.includes('tab was closed')) return 'TAB_CLOSED';
+  if (errorText.includes('read-only')) return 'READ_ONLY_PAGE';
+  return null;
+}
+
+function classifyExplorationFailure(errorType = null, partial = false) {
+  const normalized = String(errorType || '').toUpperCase();
+  if (!normalized) return partial ? 'partial' : null;
+  if (['TAB_CLOSED', 'AUTH_GATE', 'READ_ONLY_PAGE', 'SECURITY_BLOCK', 'AUTH_REQUIRED'].includes(normalized)) {
+    return 'blocked';
+  }
+  if (partial) return 'partial';
+  return 'failed';
+}
+
 // Helper: mark exploration as finished and store result for panel recovery
 async function finishExploration(result) {
   // Only reset abort flag if the user did NOT cancel. If they cancelled,
@@ -4004,8 +4031,11 @@ async function finishExploration(result) {
   // Set result first, THEN remove active flag — so listener sees result when it checks
   try {
     const { explorationActive } = await chrome.storage.session.get(['explorationActive']).catch(() => ({}));
+    const errorType = deriveExplorationErrorType(result);
     const finalResult = {
       ...result,
+      ...(errorType ? { errorType } : {}),
+      ...(errorType ? { failureClass: classifyExplorationFailure(errorType, !!result?.partial) } : (result?.partial ? { failureClass: 'partial' } : {})),
       finishedAt: Date.now(),
       finalTabId: result?.finalTabId || explorationActive?.tabId || null,
     };
@@ -8016,6 +8046,83 @@ function containsPersonalInfo(text) {
   return false;
 }
 
+function parseJsonSafely(response) {
+  return response?.json?.().catch(() => ({})) || Promise.resolve({});
+}
+
+function buildAuthFailureResponse(errorType, message, extra = {}) {
+  return {
+    success: false,
+    errorType,
+    message,
+    error: message,
+    ...extra,
+  };
+}
+
+async function performExtensionAuthRequest(endpoint, payload, options = {}) {
+  const {
+    actionLabel = 'Sign-in',
+    persistAuth = false,
+  } = options;
+
+  let response;
+  try {
+    response = await fetch(`${API_BASE}${endpoint}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+  } catch (err) {
+    return buildAuthFailureResponse(
+      'AUTH_SERVICE_UNAVAILABLE',
+      `${actionLabel} is temporarily unavailable. Check the backend service and try again.`,
+      { detail: err?.message || null }
+    );
+  }
+
+  const data = await parseJsonSafely(response);
+
+  if (!response.ok || !data?.success) {
+    if (response.status === 401 || response.status === 403) {
+      return buildAuthFailureResponse(
+        'AUTH_ERROR',
+        data?.error || `${actionLabel} failed. Check your credentials and try again.`,
+        { httpStatus: response.status }
+      );
+    }
+
+    if (response.status >= 500) {
+      return buildAuthFailureResponse(
+        'AUTH_SERVICE_UNAVAILABLE',
+        `${actionLabel} is temporarily unavailable. Check the backend service and try again.`,
+        { httpStatus: response.status }
+      );
+    }
+
+    return buildAuthFailureResponse(
+      'AUTH_ERROR',
+      data?.error || `${actionLabel} failed. Please try again.`,
+      { httpStatus: response.status || null }
+    );
+  }
+
+  if (persistAuth && data?.token) {
+    await chrome.storage.local.set({
+      token: data.token,
+      ...(data.user ? { user: JSON.stringify(data.user) } : {}),
+    });
+    await refreshMemory(data.token).catch(() => {});
+  }
+
+  return {
+    success: true,
+    token: data?.token || null,
+    user: data?.user || null,
+    message: data?.message || null,
+  };
+}
+
 async function handleMessage(request, sender) {
 
   // ── DELEGATE AUTOFILL RELAY ──────────────────────────────────────────────────
@@ -8440,51 +8547,29 @@ async function handleMessage(request, sender) {
 
   // ── LOGIN: Email + Password ──────────────────────────────
   if (request.type === 'extension_login') {
-    const { email, password } = request.data;
-    const res = await fetch(`http://localhost:3002/api/auth/extension/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password })
+    const { email, password } = request.data || {};
+    return performExtensionAuthRequest('/api/auth/extension/login', { email, password }, {
+      actionLabel: 'Sign-in',
+      persistAuth: true,
     });
-    const data = await res.json();
-    if (data.success) {
-      await chrome.storage.local.set({ token: data.token });
-      await refreshMemory(data.token).catch(() => {});
-      return { success: true };
-    }
-    return { success: false, message: data.error || 'Login failed' };
   }
 
   // ── SIGNUP: Email + Password ───────────────────────────────
   if (request.type === 'extension_signup') {
-    const { name, email, password } = request.data;
-    const res = await fetch(`${API_BASE}/api/auth/extension/signup`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, email, password })
+    const { name, email, password } = request.data || {};
+    return performExtensionAuthRequest('/api/auth/extension/signup', { name, email, password }, {
+      actionLabel: 'Sign-up',
+      persistAuth: true,
     });
-    const data = await res.json();
-    if (data.success) {
-      await chrome.storage.local.set({ token: data.token });
-      await refreshMemory(data.token).catch(() => {});
-      return { success: true };
-    }
-    return { success: false, message: data.error || 'Sign up failed' };
   }
 
   // ── RESET PASSWORD ─────────────────────────────────────────
   if (request.type === 'extension_reset_password') {
-    const { email, newPassword } = request.data;
-    const res = await fetch(`${API_BASE}/api/auth/extension/reset-password`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, newPassword })
+    const { email, newPassword } = request.data || {};
+    return performExtensionAuthRequest('/api/auth/extension/reset-password', { email, newPassword }, {
+      actionLabel: 'Password reset',
+      persistAuth: false,
     });
-    const data = await res.json();
-    if (data.success) {
-      return { success: true, message: data.message };
-    }
-    return { success: false, message: data.error || 'Password reset failed' };
   }
 
   // ── LOGIN: Google OAuth ──────────────────────────────────
@@ -8507,18 +8592,10 @@ async function handleMessage(request, sender) {
     const match = redirectUrl.match(/access_token=([^&]*)/);
     if (!match) return { success: false, message: 'No access token returned from Google.' };
 
-    const res = await fetch(`http://localhost:3002/api/auth/extension/google`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ access_token: match[1] })
+    return performExtensionAuthRequest('/api/auth/extension/google', { access_token: match[1] }, {
+      actionLabel: 'Google sign-in',
+      persistAuth: true,
     });
-    const data = await res.json();
-    if (data.success) {
-      await chrome.storage.local.set({ token: data.token });
-      await refreshMemory(data.token).catch(() => {});
-      return { success: true };
-    }
-    return { success: false, message: data.error || 'Google login failed on server.' };
   }
 
   // ── All routes below require a valid token ───────────────

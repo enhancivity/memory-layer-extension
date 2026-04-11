@@ -8,6 +8,61 @@ function truncateForDisplay(text, maxLen = 500) {
   return text.slice(0, maxLen) + '... [see full results]';
 }
 
+function getRuntimeFailureHint(errorType, fallback = '') {
+  const hints = {
+    AUTH_REQUIRED: 'Your Enhancivity session expired. Sign in again and retry.',
+    AUTH_ERROR: 'Authentication failed. Please sign out and sign back in.',
+    AUTH_SERVICE_UNAVAILABLE: 'Sign-in is temporarily unavailable. Check the backend service and try again.',
+    BACKEND_TIMEOUT: 'The server took too long. Try again in a moment.',
+    BACKEND_DOWN: 'Backend server is down (5xx). Check if the server is running.',
+    NETWORK_ERROR: 'Cannot reach the server. Check your internet connection.',
+    NO_RESPONSE: 'Extension communication failed. Try reloading the extension.',
+    HANDLER_CRASH: 'Something broke internally. Try again or reload the extension.',
+    SEND_FAILED: 'Extension communication failed before it reached the service worker. Reload the extension and try again.',
+    EXTENSION_ERROR: 'Extension communication failed. Reload the extension and try again.',
+    CHANNEL_DEAD: 'The page connection was lost while Enhancivity was working. Reload the extension and try again.',
+    INJECTION_FAILED: 'Enhancivity could not reconnect to the page. Refresh the page and try again.',
+    RESPONSE_TIMEOUT: 'The page stopped responding while Enhancivity was working. Refresh the page and try again.',
+    TAB_CLOSED: 'The target tab was closed. Please reopen the page and try again.',
+    READ_ONLY_PAGE: 'This page is read-only. Open an editable page before retrying.',
+  };
+
+  return hints[String(errorType || '').toUpperCase()] || fallback;
+}
+
+function getAuthErrorMessage(res, fallback) {
+  return res?.message || getRuntimeFailureHint(res?.errorType, fallback);
+}
+
+function getExplorationOutcomePresentation(res) {
+  const errorType = String(res?.errorType || '').toUpperCase();
+  const blockedTypes = new Set(['TAB_CLOSED', 'AUTH_GATE', 'READ_ONLY_PAGE', 'SECURITY_BLOCK', 'AUTH_REQUIRED']);
+
+  let headline = 'Exploration Failed';
+  if (res?.success) {
+    headline = 'Exploration Complete';
+  } else if (blockedTypes.has(errorType)) {
+    headline = 'Exploration Blocked';
+  } else if (res?.partial && !errorType) {
+    headline = 'Partial Results';
+  }
+
+  const rawDetail = String(res?.goalResult || res?.error || 'Exploration failed. Please try again.').trim();
+  if (headline === 'Partial Results' || res?.success) {
+    return {
+      headline,
+      body: truncateForDisplay(rawDetail || 'Exploration finished.'),
+    };
+  }
+
+  const friendly = getRuntimeFailureHint(errorType, '');
+  const body = friendly && rawDetail && !rawDetail.toLowerCase().includes(friendly.toLowerCase())
+    ? `${friendly}\n\n${truncateForDisplay(rawDetail)}`
+    : truncateForDisplay(friendly || rawDetail || 'Exploration failed. Please try again.');
+
+  return { headline, body };
+}
+
 const PLACEHOLDERS = {
   gmail:   "Analyze this email...",
   amazon:  "Evaluate this product...",
@@ -240,7 +295,7 @@ function setupAuthHandlers() {
     if (res?.success) {
       await initMainView();
     } else {
-      errorEl.textContent = res?.message || 'Login failed.';
+      errorEl.textContent = getAuthErrorMessage(res, 'Login failed.');
     }
   });
 
@@ -252,7 +307,7 @@ function setupAuthHandlers() {
     if (res?.success) {
       await initMainView();
     } else {
-      errorEl.textContent = res?.message || 'Google sign-in failed.';
+      errorEl.textContent = getAuthErrorMessage(res, 'Google sign-in failed.');
     }
   });
 }
@@ -1463,32 +1518,32 @@ async function startExploration(explorePlan, runId = activeMissionRunId) {
   // Render result
   area.innerHTML = '';
 
-  if (res?.success || res?.goalResult) {
-    const card = document.createElement('div');
-    card.className = 'action-card';
+  const presentation = getExplorationOutcomePresentation(res || {});
+  const card = document.createElement('div');
+  card.className = 'action-card';
 
-    const headlineEl = document.createElement('p');
-    headlineEl.className = 'action-headline';
-    headlineEl.textContent = res.success ? 'Exploration Complete' : 'Partial Results';
-    card.appendChild(headlineEl);
-
-    const resultEl = document.createElement('div');
-    resultEl.className = 'action-rationale';
-    resultEl.style.whiteSpace = 'pre-wrap';
-    resultEl.textContent = truncateForDisplay(res.goalResult || 'Exploration finished.');
-    card.appendChild(resultEl);
-
-    if (res.stepsUsed) {
-      const metaEl = document.createElement('p');
-      metaEl.style.cssText = 'font-size: 10px; opacity: 0.5; margin-top: 8px;';
-      metaEl.textContent = `${res.stepsUsed} steps \u00B7 ${(res.creditsUsed || 0).toFixed(1)} EU`;
-      card.appendChild(metaEl);
-    }
-
-    area.appendChild(card);
-  } else {
-    area.innerHTML = `<div class="action-card"><p class="error-message">${res?.error || 'Exploration failed.'}</p></div>`;
+  const headlineEl = document.createElement('p');
+  headlineEl.className = 'action-headline';
+  headlineEl.textContent = presentation.headline;
+  if (!res?.success && presentation.headline !== 'Partial Results') {
+    headlineEl.style.color = presentation.headline === 'Exploration Blocked' ? '#fbbf24' : '#fca5a5';
   }
+  card.appendChild(headlineEl);
+
+  const resultEl = document.createElement('div');
+  resultEl.className = 'action-rationale';
+  resultEl.style.whiteSpace = 'pre-wrap';
+  resultEl.textContent = presentation.body;
+  card.appendChild(resultEl);
+
+  if (res?.stepsUsed) {
+    const metaEl = document.createElement('p');
+    metaEl.style.cssText = 'font-size: 10px; opacity: 0.5; margin-top: 8px;';
+    metaEl.textContent = `${res.stepsUsed} steps \u00B7 ${(res.creditsUsed || 0).toFixed(1)} EU`;
+    card.appendChild(metaEl);
+  }
+
+  area.appendChild(card);
 }
 
 async function startOrchestration(searchPlan, userPrompt) {
@@ -2137,7 +2192,18 @@ function showError(msg) {
     '[NETWORK_ERROR]': 'Cannot reach the server. Check your internet connection.',
     '[NO_RESPONSE]': 'Extension communication failed. Try reloading the extension.',
     '[HANDLER_CRASH]': 'Something broke internally. Try again or reload the extension.',
+    '[SEND_FAILED]': 'Extension communication failed before it reached the service worker. Reload the extension and try again.',
+    '[EXTENSION_ERROR]': 'Extension communication failed. Reload the extension and try again.',
     '[SERVER_ERROR]': 'The server returned an error. Try again.',
+    '[BACKEND_DOWN]': 'Backend server is down (5xx). Check if the server is running.',
+    '[AUTH_ERROR]': 'Authentication failed. Please sign out and sign back in.',
+    '[AUTH_REQUIRED]': 'Your session expired. Sign in again and retry.',
+    '[AUTH_SERVICE_UNAVAILABLE]': 'Sign-in is temporarily unavailable. Check the backend service and try again.',
+    '[CHANNEL_DEAD]': 'The page connection was lost while Enhancivity was working. Reload the extension and try again.',
+    '[INJECTION_FAILED]': 'Enhancivity could not reconnect to the page. Refresh the page and try again.',
+    '[RESPONSE_TIMEOUT]': 'The page stopped responding while Enhancivity was working. Refresh the page and try again.',
+    '[TAB_CLOSED]': 'The target tab was closed. Please reopen the page and try again.',
+    '[READ_ONLY_PAGE]': 'This page is read-only. Open an editable page before retrying.',
     '[PARSE_ERROR]': 'Could not process that request — try rephrasing it.',
   };
 

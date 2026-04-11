@@ -2321,40 +2321,42 @@ async function startExploration(explorePlan, runId = activeMissionRunId) {
   }
 
   exploreWrapper.innerHTML = '';
-  if (res?.success || res?.goalResult) {
-    const card = document.createElement('div');
-    card.className = 'action-card';
-    const headlineEl = document.createElement('p');
-    headlineEl.className = 'action-headline';
-    headlineEl.textContent = res.success ? 'Exploration Complete' : 'Partial Results';
-    card.appendChild(headlineEl);
-    const resultEl = document.createElement('div');
-    resultEl.className = 'action-rationale';
-    resultEl.style.whiteSpace = 'pre-wrap';
-    resultEl.textContent = truncateForDisplay(res.goalResult || 'Exploration finished.');
-    card.appendChild(resultEl);
-    if (res.stepsUsed) {
-      const metaEl = document.createElement('p');
-      metaEl.style.cssText = 'font-size: 10px; opacity: 0.5; margin-top: 8px;';
-      metaEl.textContent = `${res.stepsUsed} steps \u00B7 ${(res.creditsUsed || 0).toFixed(1)} EU`;
-      card.appendChild(metaEl);
-    }
-    exploreWrapper.appendChild(card);
-    conversationMessages.push({
-      role: 'assistant',
-      content: `[Exploration Result] ${res.goalResult || 'Exploration completed.'}`,
-      data: { action_type: 'EXPLORE_RESULT', goalResult: res.goalResult, stepsUsed: res.stepsUsed, creditsUsed: res.creditsUsed },
-      timestamp: Date.now(),
-    });
-    saveConversation();
-  } else {
-    const errorCard = document.createElement('div');
-    errorCard.className = 'action-card';
-    errorCard.innerHTML = `<p class="error-message">${res?.error || 'Exploration failed. Please try again.'}</p>`;
-    exploreWrapper.appendChild(errorCard);
-    conversationMessages.push({ role: 'assistant', content: `[Exploration Failed] ${res?.error || 'Exploration failed.'}`, timestamp: Date.now() });
-    saveConversation();
+  const presentation = getExplorationOutcomePresentation(res || {});
+  const card = document.createElement('div');
+  card.className = 'action-card';
+  const headlineEl = document.createElement('p');
+  headlineEl.className = 'action-headline';
+  headlineEl.textContent = presentation.headline;
+  if (!res?.success && presentation.headline !== 'Partial Results') {
+    headlineEl.style.color = presentation.headline === 'Exploration Blocked' ? '#fbbf24' : '#fca5a5';
   }
+  card.appendChild(headlineEl);
+  const resultEl = document.createElement('div');
+  resultEl.className = 'action-rationale';
+  resultEl.style.whiteSpace = 'pre-wrap';
+  resultEl.textContent = presentation.body;
+  card.appendChild(resultEl);
+  if (res.stepsUsed) {
+    const metaEl = document.createElement('p');
+    metaEl.style.cssText = 'font-size: 10px; opacity: 0.5; margin-top: 8px;';
+    metaEl.textContent = `${res.stepsUsed} steps \u00B7 ${(res.creditsUsed || 0).toFixed(1)} EU`;
+    card.appendChild(metaEl);
+  }
+  exploreWrapper.appendChild(card);
+  conversationMessages.push({
+    role: 'assistant',
+    content: `[${presentation.headline}] ${presentation.body}`,
+    data: {
+      action_type: 'EXPLORE_RESULT',
+      goalResult: res.goalResult,
+      error: res.error || null,
+      errorType: res.errorType || null,
+      stepsUsed: res.stepsUsed,
+      creditsUsed: res.creditsUsed,
+    },
+    timestamp: Date.now(),
+  });
+  saveConversation();
 
   resultsArea.classList.remove('hidden');
   chatArea.scrollTop = chatArea.scrollHeight;
@@ -2713,6 +2715,63 @@ function attachExplorationHUD(activeState) {
   chrome.storage.onChanged.addListener(explorationListener);
 }
 
+function getRuntimeFailureHint(errorType, fallback = '') {
+  const hints = {
+    AUTH_REQUIRED: 'Your Enhancivity session expired. Sign in again and retry.',
+    AUTH_ERROR: 'Authentication failed. Please sign out and sign back in.',
+    AUTH_SERVICE_UNAVAILABLE: 'Sign-in is temporarily unavailable. Check the backend service and try again.',
+    BACKEND_TIMEOUT: 'The server took too long. Try again in a moment.',
+    BACKEND_DOWN: 'Backend server is down (5xx). Check if the server is running.',
+    NETWORK_ERROR: 'Cannot reach the server. Check your internet connection.',
+    NO_RESPONSE: 'Extension communication failed. Try reloading the extension.',
+    HANDLER_CRASH: 'Something broke internally. Try again or reload the extension.',
+    SEND_FAILED: 'Extension communication failed before it reached the service worker. Reload the extension and try again.',
+    EXTENSION_ERROR: 'Extension communication failed. Reload the extension and try again.',
+    CHANNEL_DEAD: 'The page connection was lost while Enhancivity was working. Reload the extension and try again.',
+    INJECTION_FAILED: 'Enhancivity could not reconnect to the page. Refresh the page and try again.',
+    RESPONSE_TIMEOUT: 'The page stopped responding while Enhancivity was working. Refresh the page and try again.',
+    TAB_CLOSED: 'The target tab was closed. Please reopen the page and try again.',
+    READ_ONLY_PAGE: 'This page is read-only. Open an editable page before retrying.',
+    AUTH_GATE: 'This page now requires you to sign in before Enhancivity can continue.',
+    SECURITY_BLOCK: 'Enhancivity stopped because this action reached a protected sign-in or sensitive page.',
+  };
+
+  return hints[String(errorType || '').toUpperCase()] || fallback;
+}
+
+function getAuthErrorMessage(res, fallback) {
+  return res?.message || getRuntimeFailureHint(res?.errorType, fallback);
+}
+
+function getExplorationOutcomePresentation(res) {
+  const errorType = String(res?.errorType || '').toUpperCase();
+  const blockedTypes = new Set(['TAB_CLOSED', 'AUTH_GATE', 'READ_ONLY_PAGE', 'SECURITY_BLOCK', 'AUTH_REQUIRED']);
+
+  let headline = 'Exploration Failed';
+  if (res?.success) {
+    headline = 'Exploration Complete';
+  } else if (blockedTypes.has(errorType)) {
+    headline = 'Exploration Blocked';
+  } else if (res?.partial && !errorType) {
+    headline = 'Partial Results';
+  }
+
+  const rawDetail = String(res?.goalResult || res?.error || 'Exploration failed. Please try again.').trim();
+  if (headline === 'Partial Results' || res?.success) {
+    return {
+      headline,
+      body: truncateForDisplay(rawDetail || 'Exploration finished.'),
+    };
+  }
+
+  const friendly = getRuntimeFailureHint(errorType, '');
+  const body = friendly && rawDetail && !rawDetail.toLowerCase().includes(friendly.toLowerCase())
+    ? `${friendly}\n\n${truncateForDisplay(rawDetail)}`
+    : truncateForDisplay(friendly || rawDetail || 'Exploration failed. Please try again.');
+
+  return { headline, body };
+}
+
 function showExplorationResult(res) {
   const recoveryWrapper = document.getElementById('explore-recovery-wrapper');
   if (recoveryWrapper) recoveryWrapper.remove();
@@ -2727,40 +2786,46 @@ function showExplorationResult(res) {
     return;
   }
 
-  if (res.success || res.goalResult) {
-    const card = document.createElement('div');
-    card.className = 'action-card';
-    const headlineEl = document.createElement('p');
-    headlineEl.className = 'action-headline';
-    headlineEl.textContent = res.success ? 'Exploration Complete' : 'Partial Results';
-    card.appendChild(headlineEl);
-    const resultEl = document.createElement('div');
-    resultEl.className = 'action-rationale';
-    resultEl.style.whiteSpace = 'pre-wrap';
-    resultEl.textContent = truncateForDisplay(res.goalResult || 'Exploration finished.');
-    card.appendChild(resultEl);
-    if (res.stepsUsed) {
-      const metaEl = document.createElement('p');
-      metaEl.style.cssText = 'font-size: 10px; opacity: 0.5; margin-top: 8px;';
-      metaEl.textContent = `${res.stepsUsed} steps \u00B7 ${(res.creditsUsed || 0).toFixed(1)} EU`;
-      card.appendChild(metaEl);
-    }
-    wrapper.appendChild(card);
-    conversationMessages.push({
-      role: 'assistant',
-      content: `[Exploration Result] ${res.goalResult || 'Exploration completed.'}`,
-      data: { action_type: 'EXPLORE_RESULT', goalResult: res.goalResult, stepsUsed: res.stepsUsed, creditsUsed: res.creditsUsed },
-      timestamp: Date.now(),
-    });
-    saveConversation();
-  } else {
-    const errorCard = document.createElement('div');
-    errorCard.className = 'action-card';
-    errorCard.innerHTML = `<p class="error-message">${res.error || 'Exploration failed. Please try again.'}</p>`;
-    wrapper.appendChild(errorCard);
-    conversationMessages.push({ role: 'assistant', content: `[Exploration Failed] ${res.error || 'Exploration failed.'}`, timestamp: Date.now() });
-    saveConversation();
+  const presentation = getExplorationOutcomePresentation(res);
+  const card = document.createElement('div');
+  card.className = 'action-card';
+
+  const headlineEl = document.createElement('p');
+  headlineEl.className = 'action-headline';
+  headlineEl.textContent = presentation.headline;
+  if (!res?.success && presentation.headline !== 'Partial Results') {
+    headlineEl.style.color = presentation.headline === 'Exploration Blocked' ? '#fbbf24' : '#fca5a5';
   }
+  card.appendChild(headlineEl);
+
+  const resultEl = document.createElement('div');
+  resultEl.className = 'action-rationale';
+  resultEl.style.whiteSpace = 'pre-wrap';
+  resultEl.textContent = presentation.body;
+  card.appendChild(resultEl);
+
+  if (res.stepsUsed) {
+    const metaEl = document.createElement('p');
+    metaEl.style.cssText = 'font-size: 10px; opacity: 0.5; margin-top: 8px;';
+    metaEl.textContent = `${res.stepsUsed} steps \u00B7 ${(res.creditsUsed || 0).toFixed(1)} EU`;
+    card.appendChild(metaEl);
+  }
+
+  wrapper.appendChild(card);
+  conversationMessages.push({
+    role: 'assistant',
+    content: `[${presentation.headline}] ${presentation.body}`,
+    data: {
+      action_type: 'EXPLORE_RESULT',
+      goalResult: res.goalResult,
+      error: res.error || null,
+      errorType: res.errorType || null,
+      stepsUsed: res.stepsUsed,
+      creditsUsed: res.creditsUsed,
+    },
+    timestamp: Date.now(),
+  });
+  saveConversation();
 
   resultsArea.appendChild(wrapper);
   resultsArea.classList.remove('hidden');
@@ -2873,18 +2938,22 @@ function renderLoginRequired(pauseReason, resumeStateKey, authType) {
     }
 
     if (res?.success || res?.goalResult) {
+      const presentation = getExplorationOutcomePresentation(res || {});
       const rWrapper = document.createElement('div');
       rWrapper.className = 'msg msg-assistant';
       const rCard = document.createElement('div');
       rCard.className = 'action-card';
       const h = document.createElement('p');
       h.className = 'action-headline';
-      h.textContent = res.success ? 'Exploration Complete' : 'Partial Results';
+      h.textContent = presentation.headline;
+      if (!res?.success && presentation.headline !== 'Partial Results') {
+        h.style.color = presentation.headline === 'Exploration Blocked' ? '#fbbf24' : '#fca5a5';
+      }
       rCard.appendChild(h);
       const r = document.createElement('div');
       r.className = 'action-rationale';
       r.style.whiteSpace = 'pre-wrap';
-      r.textContent = truncateForDisplay(res.goalResult || 'Exploration finished.');
+      r.textContent = presentation.body;
       rCard.appendChild(r);
       if (res.stepsUsed) {
         const m = document.createElement('p');
@@ -2896,8 +2965,8 @@ function renderLoginRequired(pauseReason, resumeStateKey, authType) {
       resultsArea.appendChild(rWrapper);
       conversationMessages.push({
         role: 'assistant',
-        content: `[Exploration Result] ${res.goalResult || 'Exploration completed.'}`,
-        data: { action_type: 'EXPLORE_RESULT', goalResult: res.goalResult, stepsUsed: res.stepsUsed, creditsUsed: res.creditsUsed },
+        content: `[${presentation.headline}] ${presentation.body}`,
+        data: { action_type: 'EXPLORE_RESULT', goalResult: res.goalResult, error: res.error || null, errorType: res.errorType || null, stepsUsed: res.stepsUsed, creditsUsed: res.creditsUsed },
         timestamp: Date.now(),
       });
       saveConversation();
@@ -2974,9 +3043,18 @@ function showError(msg) {
     '[NETWORK_ERROR]': 'Cannot reach the server. Check your internet connection.',
     '[NO_RESPONSE]': 'Extension communication failed. Try reloading the extension.',
     '[HANDLER_CRASH]': 'Something broke internally. Try again or reload the extension.',
+    '[SEND_FAILED]': 'Extension communication failed before it reached the service worker. Reload the extension and try again.',
+    '[EXTENSION_ERROR]': 'Extension communication failed. Reload the extension and try again.',
     '[SERVER_ERROR]': 'Server error \u2014 try again or check if the backend is running.',
     '[BACKEND_DOWN]': 'Backend server is down (5xx). Check if the server is running.',
     '[AUTH_ERROR]': 'Authentication failed. Please sign out and sign back in.',
+    '[AUTH_REQUIRED]': 'Your session expired. Sign in again and retry.',
+    '[AUTH_SERVICE_UNAVAILABLE]': 'Sign-in is temporarily unavailable. Check the backend service and try again.',
+    '[CHANNEL_DEAD]': 'The page connection was lost while Enhancivity was working. Reload the extension and try again.',
+    '[INJECTION_FAILED]': 'Enhancivity could not reconnect to the page. Refresh the page and try again.',
+    '[RESPONSE_TIMEOUT]': 'The page stopped responding while Enhancivity was working. Refresh the page and try again.',
+    '[TAB_CLOSED]': 'The target tab was closed. Please reopen the page and try again.',
+    '[READ_ONLY_PAGE]': 'This page is read-only. Open an editable page before retrying.',
     '[RATE_LIMITED]': 'Too many requests \u2014 wait a moment and try again.',
     '[TOKEN_LIMIT]': 'Request too large \u2014 try a shorter prompt or clear conversation.',
     '[PARSE_ERROR]': 'Could not process that request \u2014 try rephrasing it.',
@@ -3665,7 +3743,7 @@ function setupAuthHandlers() {
         showView('#main-view');
         await initMainView();
       } else {
-        authError.textContent = res?.message || 'Login failed. Check your email and password.';
+        authError.textContent = getAuthErrorMessage(res, 'Login failed. Check your email and password.');
         authSubmit.textContent = 'Sign In';
         authSubmit.disabled = false;
       }
@@ -3681,7 +3759,7 @@ function setupAuthHandlers() {
         showView('#main-view');
         await initMainView();
       } else {
-        authError.textContent = res?.message || 'Sign up failed.';
+        authError.textContent = getAuthErrorMessage(res, 'Sign up failed.');
         authSubmit.textContent = 'Sign Up';
         authSubmit.disabled = false;
       }
@@ -3695,7 +3773,7 @@ function setupAuthHandlers() {
         if (authSuccess) { authSuccess.textContent = res.message || 'Password reset. You can now sign in.'; authSuccess.classList.remove('hidden'); }
         setTimeout(() => setAuthMode('signin'), 2000);
       } else {
-        authError.textContent = res?.message || 'Password reset failed.';
+        authError.textContent = getAuthErrorMessage(res, 'Password reset failed.');
       }
       authSubmit.textContent = 'Reset Password';
       authSubmit.disabled = false;
@@ -4002,4 +4080,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 // ── Launch ───────────────────────────────────────────────────
 
-document.addEventListener('DOMContentLoaded', init);
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', init, { once: true });
+} else {
+  init();
+}
