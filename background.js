@@ -451,16 +451,12 @@ function watchForLoginCompletion(tabId, resumeStateKey, token) {
 
         // Side panel persists — no re-injection needed for panel UI
 
-        // Resume the exploration loop
-        const result = await runExplorationLoop(
-          resumeState.explorePlan,
+        await runExploreMissionWithLifecycle({
+          explorePlan: resumeState.explorePlan,
           tabId,
           token,
           resumeState,
-        );
-
-        // Store result for panel to pick up
-        await finishExploration(result);
+        });
       }
     } catch (err) {
       console.warn('[AuthBridge] Auto-resume check error:', err.message);
@@ -732,6 +728,299 @@ async function persistAgentMissionEnvelope(envelope) {
 
 async function clearAgentMissionEnvelope() {
   await chrome.storage.session.remove(AGENT_MISSION_ENVELOPE_KEY).catch(() => {});
+}
+
+function normalizeExploreMissionContext(missionContext = null) {
+  if (!missionContext || typeof missionContext !== 'object' || Array.isArray(missionContext)) return null;
+
+  const initialTabId = Number.isFinite(Number(missionContext.initialTabId))
+    ? Number(missionContext.initialTabId)
+    : null;
+
+  return {
+    missionId: missionContext.missionId || null,
+    threadId: missionContext.threadId || null,
+    missionStartedAt: missionContext.missionStartedAt || missionContext.startedAt || null,
+    originalPrompt: missionContext.originalPrompt || null,
+    initialTabId,
+    initialPageUrl: missionContext.initialPageUrl || null,
+    initialPageTitle: missionContext.initialPageTitle || null,
+  };
+}
+
+function normalizeExploreContinuationContext(continuationContext = null, resumeState = null) {
+  const raw = continuationContext && typeof continuationContext === 'object'
+    ? continuationContext
+    : resumeState && typeof resumeState === 'object'
+      ? (resumeState.continuationContext || resumeState)
+      : null;
+
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+
+  const structuredData = raw.structuredData && typeof raw.structuredData === 'object' && !Array.isArray(raw.structuredData)
+    ? { ...raw.structuredData }
+    : {};
+  const remainingSteps = Array.isArray(raw.remainingSteps) ? [...raw.remainingSteps] : [];
+  const completedSteps = Array.isArray(raw.completedSteps) ? [...raw.completedSteps] : [];
+  const previousPhases = Array.isArray(raw.previousPhases) ? [...raw.previousPhases] : [];
+  const missionContext = normalizeExploreMissionContext(
+    raw.missionContext || {
+      missionId: raw.missionId,
+      threadId: raw.threadId,
+      missionStartedAt: raw.missionStartedAt,
+      originalPrompt: raw.originalPrompt,
+      initialTabId: raw.initialTabId,
+      initialPageUrl: raw.initialPageUrl,
+      initialPageTitle: raw.initialPageTitle,
+    }
+  );
+  const normalized = {
+    phase: Number.isFinite(Number(raw.phase)) ? Number(raw.phase) : 1,
+    previousPhases,
+    originalPrompt: raw.originalPrompt || null,
+    totalSteps: Number.isFinite(Number(raw.totalSteps)) ? Number(raw.totalSteps) : 0,
+    dataBuffer: typeof raw.dataBuffer === 'string' ? raw.dataBuffer : '',
+    structuredData,
+    remainingSteps,
+    completedSteps,
+    missionContext,
+  };
+
+  const hasMeaningfulState = Boolean(
+    normalized.dataBuffer ||
+    normalized.originalPrompt ||
+    normalized.totalSteps > 0 ||
+    previousPhases.length > 0 ||
+    remainingSteps.length > 0 ||
+    completedSteps.length > 0 ||
+    Object.keys(structuredData).length > 0 ||
+    missionContext?.missionId
+  );
+
+  if (!hasMeaningfulState && !resumeState?.continuityRequired) {
+    return null;
+  }
+
+  return normalized;
+}
+
+function buildExploreContinuationSnapshot({
+  phase = 1,
+  previousPhases = [],
+  originalPrompt = null,
+  totalSteps = 0,
+  dataBuffer = '',
+  isStructuredMode = false,
+  structuredSteps = null,
+  currentStepIndex = 0,
+  structuredData = {},
+  missionContext = null,
+  goal = null,
+} = {}) {
+  const snapshot = {
+    phase: Number.isFinite(Number(phase)) ? Number(phase) : 1,
+    previousPhases: Array.isArray(previousPhases) ? [...previousPhases] : [],
+    originalPrompt: originalPrompt || goal || null,
+    totalSteps: Number.isFinite(Number(totalSteps)) ? Number(totalSteps) : 0,
+    dataBuffer: typeof dataBuffer === 'string' ? dataBuffer : '',
+  };
+
+  const normalizedStructuredData = structuredData && typeof structuredData === 'object' && !Array.isArray(structuredData)
+    ? { ...structuredData }
+    : {};
+
+  if (isStructuredMode && Array.isArray(structuredSteps)) {
+    snapshot.remainingSteps = structuredSteps.slice(currentStepIndex);
+    snapshot.completedSteps = structuredSteps.slice(0, currentStepIndex);
+    snapshot.structuredData = normalizedStructuredData;
+  } else if (Object.keys(normalizedStructuredData).length > 0) {
+    snapshot.structuredData = normalizedStructuredData;
+  }
+
+  const normalizedMissionContext = normalizeExploreMissionContext(missionContext);
+  if (normalizedMissionContext) {
+    snapshot.missionContext = normalizedMissionContext;
+  }
+
+  return snapshot;
+}
+
+function buildExploreResumeCheckpoint({
+  stepLog = [],
+  currentStrategy = null,
+  creditsUsed = 0,
+  consecutiveFailures = 0,
+  nextStep = 1,
+  explorePlan = null,
+  tabId = null,
+  continuationContext = null,
+} = {}) {
+  const normalizedContinuation = normalizeExploreContinuationContext(continuationContext);
+
+  return {
+    checkpointVersion: 2,
+    continuityRequired: !!normalizedContinuation,
+    stepLog: Array.isArray(stepLog) ? [...stepLog] : [],
+    currentStrategy: currentStrategy || explorePlan?.strategy || null,
+    creditsUsed: Number.isFinite(Number(creditsUsed)) ? Number(creditsUsed) : 0,
+    consecutiveFailures: Number.isFinite(Number(consecutiveFailures)) ? Number(consecutiveFailures) : 0,
+    nextStep: Number.isFinite(Number(nextStep)) ? Number(nextStep) : 1,
+    explorePlan,
+    tabId: Number.isFinite(Number(tabId)) ? Number(tabId) : null,
+    continuationContext: normalizedContinuation,
+    dataBuffer: normalizedContinuation?.dataBuffer || '',
+    structuredData: normalizedContinuation?.structuredData || {},
+    remainingSteps: normalizedContinuation?.remainingSteps || [],
+    completedSteps: normalizedContinuation?.completedSteps || [],
+    phase: normalizedContinuation?.phase || 1,
+    previousPhases: normalizedContinuation?.previousPhases || [],
+    originalPrompt: normalizedContinuation?.originalPrompt || null,
+    totalSteps: normalizedContinuation?.totalSteps || 0,
+    missionContext: normalizedContinuation?.missionContext || null,
+  };
+}
+
+function getExploreResumeContinuityError(resumeState, continuationContext) {
+  if (!resumeState?.continuityRequired) return null;
+  if (continuationContext) return null;
+  return 'Unable to safely restore the saved mission state after the interruption. Please restart this mission so the agent does not continue with stale or partial context.';
+}
+
+async function finalizeExploreMissionLifecycle(token, missionContext, result, fallbackTabId = null, fallbackPrompt = null) {
+  const normalizedMissionContext = normalizeExploreMissionContext(missionContext);
+  const missionId = normalizedMissionContext?.missionId || null;
+  if (!token || !missionId || !result || typeof result !== 'object') return result;
+
+  const missionGoal = normalizedMissionContext?.originalPrompt || fallbackPrompt || result?.goalResult || 'Explore mission';
+  const missionStartedAt = normalizedMissionContext?.missionStartedAt || new Date().toISOString();
+  const finalTabId = Number.isFinite(Number(result?.finalTabId))
+    ? Number(result.finalTabId)
+    : Number.isFinite(Number(fallbackTabId))
+      ? Number(fallbackTabId)
+      : normalizedMissionContext?.initialTabId || null;
+  const finalMissionContext = finalTabId ? await chrome.tabs.get(finalTabId).catch(() => null) : null;
+  const isCancelled = /cancelled by user/i.test(result?.error || '');
+  const missionStatus = result?.paused
+    ? 'WAITING_USER'
+    : result?.success
+      ? 'COMPLETED'
+      : isCancelled
+        ? 'CANCELED'
+        : 'FAILED';
+  const completedAt = missionStatus === 'WAITING_USER' ? undefined : new Date().toISOString();
+  const lastKnownContext = {
+    tabId: finalTabId || null,
+    pageUrl: finalMissionContext?.url || normalizedMissionContext?.initialPageUrl || null,
+    pageTitle: finalMissionContext?.title || normalizedMissionContext?.initialPageTitle || null,
+    resumeStateKey: result?.resumeStateKey || null,
+    authType: result?.authType || null,
+  };
+
+  await updateAgentMissionState(token, missionId, {
+    status: missionStatus,
+    currentStepOrder: 1,
+    structuredOutputs: result?.structuredData || {},
+    lastKnownContext,
+    completedAt,
+  });
+
+  await upsertAgentMissionStepState(token, missionId, {
+    stepOrder: 1,
+    goal: missionGoal,
+    targetUrl: lastKnownContext.pageUrl,
+    status: missionStatus === 'WAITING_USER'
+      ? 'WAITING_USER'
+      : missionStatus === 'COMPLETED'
+        ? 'COMPLETED'
+        : missionStatus === 'CANCELED'
+          ? 'CANCELED'
+          : 'FAILED',
+    outputs: result?.structuredData || {},
+    runtimeData: {
+      stepsUsed: result?.stepsUsed || 0,
+      creditsUsed: result?.creditsUsed || 0,
+      phasesUsed: result?.phasesUsed || 0,
+      goalResult: result?.goalResult || null,
+      paused: !!result?.paused,
+    },
+    lastError: result?.success ? null : (result?.error || result?.pauseReason || null),
+    completedAt,
+  });
+
+  if (missionStatus === 'WAITING_USER') {
+    await persistAgentMissionEnvelope({
+      active: true,
+      missionId,
+      threadId: normalizedMissionContext?.threadId || null,
+      executionMode: 'EXPLORE',
+      status: missionStatus,
+      originalPrompt: missionGoal,
+      currentStepOrder: 1,
+      totalSteps: 1,
+      currentStepLabel: 'Waiting for you',
+      nextStepLabel: result?.pauseReason || 'Resume mission',
+      lastError: result?.pauseReason || null,
+      startedAt: missionStartedAt,
+      completedAt: null,
+      structuredOutputs: result?.structuredData || {},
+      lastKnownContext,
+      steps: [{
+        stepOrder: 1,
+        goal: missionGoal,
+        targetDomain: null,
+        status: 'WAITING_USER',
+        dependsOn: [],
+        inputs: {},
+        outputs: result?.structuredData || {},
+        runtimeData: {
+          executionMethod: 'structured_explore',
+          paused: true,
+        },
+        successSignals: ['mission goal achieved'],
+        startedAt: missionStartedAt,
+      }],
+    });
+  } else {
+    await clearAgentMissionEnvelope();
+  }
+
+  return result;
+}
+
+async function runExploreMissionWithLifecycle({
+  explorePlan,
+  tabId,
+  token,
+  resumeState = null,
+  continuationContext = null,
+  missionContext = null,
+  fallbackPrompt = null,
+} = {}) {
+  const restoredContinuationContext = normalizeExploreContinuationContext(continuationContext, resumeState);
+  const continuityError = getExploreResumeContinuityError(resumeState, restoredContinuationContext);
+  const resolvedMissionContext = normalizeExploreMissionContext(
+    missionContext || restoredContinuationContext?.missionContext || resumeState?.missionContext
+  );
+
+  const result = continuityError
+    ? await finishExploration({
+        success: false,
+        error: continuityError,
+        goalResult: continuityError,
+        stepLog: resumeState?.stepLog || [],
+        ...(restoredContinuationContext?.structuredData ? { structuredData: restoredContinuationContext.structuredData } : {}),
+      })
+    : await runExplorationLoop(explorePlan, tabId, token, resumeState, restoredContinuationContext);
+
+  await finalizeExploreMissionLifecycle(
+    token,
+    resolvedMissionContext,
+    result,
+    resumeState?.tabId || tabId,
+    fallbackPrompt || resolvedMissionContext?.originalPrompt || explorePlan?.goal
+  );
+
+  return result;
 }
 
 // Refresh memory on browser startup (service worker wakes up)
@@ -3714,8 +4003,15 @@ async function finishExploration(result) {
   if (!explorationAborted) explorationAborted = false;
   // Set result first, THEN remove active flag — so listener sees result when it checks
   try {
-    await chrome.storage.session.set({ explorationResult: { ...result, finishedAt: Date.now() } });
+    const { explorationActive } = await chrome.storage.session.get(['explorationActive']).catch(() => ({}));
+    const finalResult = {
+      ...result,
+      finishedAt: Date.now(),
+      finalTabId: result?.finalTabId || explorationActive?.tabId || null,
+    };
+    await chrome.storage.session.set({ explorationResult: finalResult });
     await chrome.storage.session.remove('explorationActive');
+    return finalResult;
   } catch (e) {
     console.warn('[Explore] finishExploration storage write failed:', e.message);
   }
@@ -4704,6 +5000,7 @@ async function runDeterministicGoogleMeetMeetingCapture(tabId, token, {
 
 async function runExplorationLoop(explorePlan, tabId, token, resumeState = null, continuationContext = null) {
   const { goal, strategy, maxSteps, creditBudget, startAction } = explorePlan;
+  const restoredContinuationContext = normalizeExploreContinuationContext(continuationContext, resumeState);
 
   // Validate startAction before proceeding
   if (!resumeState && (!startAction || !startAction.type)) {
@@ -4737,26 +5034,27 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
   const STEP_TIMEOUT_MS = 45000; // 45 seconds per step
 
   // Restore structured mode from continuation context (phase transitions)
-  if (continuationContext?.remainingSteps?.length > 0) {
+  if (restoredContinuationContext?.remainingSteps?.length > 0) {
     isStructuredMode = true;
-    structuredSteps = continuationContext.remainingSteps;
-    structuredData = continuationContext.structuredData || {};
+    structuredSteps = restoredContinuationContext.remainingSteps;
+    structuredData = restoredContinuationContext.structuredData || {};
     stepStartTime = Date.now();
     console.log(`[Explore] Phase continuation: resuming structured mode with ${structuredSteps.length} remaining steps`);
   }
 
   // Auto-continuation context
-  const currentPhase = continuationContext?.phase || 1;
-  const previousPhases = continuationContext?.previousPhases || [];
-  const originalPrompt = continuationContext?.originalPrompt || null;
-  const totalStepsAcrossPhases = continuationContext?.totalSteps || 0;
+  const currentPhase = restoredContinuationContext?.phase || 1;
+  const previousPhases = restoredContinuationContext?.previousPhases || [];
+  const originalPrompt = restoredContinuationContext?.originalPrompt || null;
+  const totalStepsAcrossPhases = restoredContinuationContext?.totalSteps || 0;
+  const missionContext = restoredContinuationContext?.missionContext || null;
 
   // Data Scratchpad: persists extracted data across steps AND phases.
   // The AI writes to this via `extractedData` field in its response.
   // This survives history compression (always injected in full) and phase transitions.
   // Increased to 64KB to support large data transfer tasks (Notion → Excel, etc.)
   const DATA_BUFFER_MAX = 64000;
-  let dataBuffer = continuationContext?.dataBuffer || '';
+  let dataBuffer = restoredContinuationContext?.dataBuffer || '';
 
   // Mark exploration as in-progress (so re-injected panel can detect it)
   try {
@@ -5054,12 +5352,30 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
         if (authType === 'two_factor' || authType === 'captcha') {
           console.log(`[AuthGate] ${authType} detected — immediate pause, no bypass attempt`);
           const stateKey = `exploreResume_${Date.now()}`;
+          const resumeCheckpoint = buildExploreResumeCheckpoint({
+            stepLog,
+            currentStrategy,
+            creditsUsed,
+            consecutiveFailures,
+            nextStep: step,
+            explorePlan,
+            tabId: currentTabId,
+            continuationContext: buildExploreContinuationSnapshot({
+              phase: currentPhase,
+              previousPhases,
+              originalPrompt,
+              totalSteps: totalStepsAcrossPhases,
+              dataBuffer,
+              isStructuredMode,
+              structuredSteps,
+              currentStepIndex,
+              structuredData,
+              missionContext,
+              goal,
+            }),
+          });
           await chrome.storage.session.set({
-            [stateKey]: {
-              stepLog, currentStrategy, creditsUsed,
-              consecutiveFailures, nextStep: step,
-              explorePlan, tabId: currentTabId,
-            },
+            [stateKey]: resumeCheckpoint,
           });
 
           const pauseMsg = authType === 'two_factor'
@@ -5115,12 +5431,30 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
         // No session found or bypass failed — must pause for manual login
         console.log(`[AuthGate] No usable session for ${loginDomain} — pausing for user login`);
         const stateKey = `exploreResume_${Date.now()}`;
+        const resumeCheckpoint = buildExploreResumeCheckpoint({
+          stepLog,
+          currentStrategy,
+          creditsUsed,
+          consecutiveFailures,
+          nextStep: step,
+          explorePlan,
+          tabId: currentTabId,
+          continuationContext: buildExploreContinuationSnapshot({
+            phase: currentPhase,
+            previousPhases,
+            originalPrompt,
+            totalSteps: totalStepsAcrossPhases,
+            dataBuffer,
+            isStructuredMode,
+            structuredSteps,
+            currentStepIndex,
+            structuredData,
+            missionContext,
+            goal,
+          }),
+        });
         await chrome.storage.session.set({
-          [stateKey]: {
-            stepLog, currentStrategy, creditsUsed,
-            consecutiveFailures, nextStep: step,
-            explorePlan, tabId: currentTabId,
-          },
+          [stateKey]: resumeCheckpoint,
         });
 
         await updateExplorationProgress(step, maxSteps,
@@ -5954,12 +6288,30 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
 
           // No bypass possible — pause with auto-resume watcher
           const stateKey = `exploreResume_${Date.now()}`;
+          const resumeCheckpoint = buildExploreResumeCheckpoint({
+            stepLog,
+            currentStrategy,
+            creditsUsed,
+            consecutiveFailures,
+            nextStep: step,
+            explorePlan,
+            tabId: currentTabId,
+            continuationContext: buildExploreContinuationSnapshot({
+              phase: currentPhase,
+              previousPhases,
+              originalPrompt,
+              totalSteps: totalStepsAcrossPhases,
+              dataBuffer,
+              isStructuredMode,
+              structuredSteps,
+              currentStepIndex,
+              structuredData,
+              missionContext,
+              goal,
+            }),
+          });
           await chrome.storage.session.set({
-            [stateKey]: {
-              stepLog, currentStrategy, creditsUsed,
-              consecutiveFailures, nextStep: step,
-              explorePlan, tabId: currentTabId,
-            },
+            [stateKey]: resumeCheckpoint,
           });
 
           await updateExplorationProgress(step, maxSteps,
@@ -6734,19 +7086,19 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
         startAction: { type: 'scrape_page', description: `Phase ${newPhaseNumber} — observing current page state` },
       };
 
-      const newContinuationContext = {
+      const newContinuationContext = buildExploreContinuationSnapshot({
         phase: newPhaseNumber,
         previousPhases: newPreviousPhases,
         originalPrompt: originalPrompt || goal,
         totalSteps: newTotalSteps,
-        dataBuffer: dataBuffer || undefined,
-        // Structured mode: carry remaining steps and data across phases
-        ...(isStructuredMode && structuredSteps ? {
-          remainingSteps: structuredSteps.slice(currentStepIndex),
-          completedSteps: structuredSteps.slice(0, currentStepIndex),
-          structuredData,
-        } : {}),
-      };
+        dataBuffer,
+        isStructuredMode,
+        structuredSteps,
+        currentStepIndex,
+        structuredData,
+        missionContext,
+        goal,
+      });
 
       // Brief pause between phases
       await new Promise(r => setTimeout(r, 1000));
@@ -10306,6 +10658,9 @@ async function handleMessage(request, sender) {
   if (request.type === 'explore_start') {
     explorationAborted = false; // Reset abort flag for new exploration
     const { explorePlan, userPrompt } = request.data;
+    const missionId = request.data?.missionId || explorePlan?.missionId || null;
+    const threadId = request.data?.threadId || explorePlan?.threadId || null;
+    const missionGoal = userPrompt || explorePlan?.goal || '';
     if (!explorePlan || !explorePlan.goal) {
       return { success: false, error: 'Invalid explore plan: no goal specified.' };
     }
@@ -10321,18 +10676,93 @@ async function handleMessage(request, sender) {
       return { success: false, error: 'Could not determine which tab to explore.' };
     }
 
+    const missionStartedAt = new Date().toISOString();
+    const initialMissionContext = await chrome.tabs.get(tabId).catch(() => null);
+    const exploreMissionContext = missionId
+      ? {
+          missionId,
+          threadId: threadId || null,
+          missionStartedAt,
+          originalPrompt: missionGoal,
+          initialTabId: tabId,
+          initialPageUrl: initialMissionContext?.url || null,
+          initialPageTitle: initialMissionContext?.title || null,
+        }
+      : null;
+    if (missionId) {
+      await persistAgentMissionEnvelope({
+        active: true,
+        missionId,
+        threadId: threadId || null,
+        executionMode: 'EXPLORE',
+        status: 'RUNNING',
+        originalPrompt: missionGoal,
+        currentStepOrder: 1,
+        totalSteps: 1,
+        currentStepLabel: 'Exploring mission',
+        nextStepLabel: 'Capturing the final result',
+        lastError: null,
+        startedAt: missionStartedAt,
+        completedAt: null,
+        structuredOutputs: {},
+        lastKnownContext: {
+          tabId,
+          pageUrl: initialMissionContext?.url || null,
+          pageTitle: initialMissionContext?.title || null,
+        },
+        steps: [{
+          stepOrder: 1,
+          goal: missionGoal,
+          targetDomain: null,
+          status: 'RUNNING',
+          dependsOn: [],
+          inputs: {},
+          outputs: {},
+          runtimeData: {
+            executionMethod: 'structured_explore',
+            controller: explorePlan?.controller || 'mission_controller',
+          },
+          successSignals: ['mission goal achieved'],
+          startedAt: missionStartedAt,
+        }],
+      });
+      await updateAgentMissionState(token, missionId, {
+        status: 'RUNNING',
+        currentStepOrder: 1,
+        startedAt: missionStartedAt,
+        lastKnownContext: {
+          tabId,
+          pageUrl: initialMissionContext?.url || null,
+          pageTitle: initialMissionContext?.title || null,
+        },
+      });
+      await upsertAgentMissionStepState(token, missionId, {
+        stepOrder: 1,
+        goal: missionGoal,
+        targetUrl: initialMissionContext?.url || null,
+        status: 'RUNNING',
+        runtimeData: {
+          executionMethod: 'structured_explore',
+          controller: explorePlan?.controller || 'mission_controller',
+        },
+        startedAt: missionStartedAt,
+      });
+    }
+
     await resetSessionActionHistory(tabId);
 
     // Clear stale result before starting
     await chrome.storage.session.remove(['explorationResult']).catch(() => {});
 
     // Initial continuation context with the original user prompt
-    const initialContinuationContext = {
+    const initialContinuationContext = buildExploreContinuationSnapshot({
       phase: 1,
       previousPhases: [],
       originalPrompt: userPrompt || explorePlan.goal,
       totalSteps: 0,
-    };
+      missionContext: exploreMissionContext,
+      goal: explorePlan.goal,
+    });
 
     // Run in background — don't await (prevents message channel timeout)
     // Retry wrapper for transient Chrome errors ("Tabs cannot be edited right now")
@@ -10342,7 +10772,14 @@ async function handleMessage(request, sender) {
       const MAX_LOOP_RETRIES = 2;
       for (let loopAttempt = 0; loopAttempt <= MAX_LOOP_RETRIES; loopAttempt++) {
         try {
-          const result = await runExplorationLoop(explorePlan, tabId, token, null, initialContinuationContext);
+          const result = await runExploreMissionWithLifecycle({
+            explorePlan,
+            tabId,
+            token,
+            continuationContext: initialContinuationContext,
+            missionContext: exploreMissionContext,
+            fallbackPrompt: missionGoal,
+          });
           chrome.storage.session.set({ explorationResult: result }).catch(() => {});
           console.log(`[Explore] Loop completed in background (${result.phasesUsed || 1} phase(s), ${result.stepsUsed || 0} steps). Result stored.`);
           return; // success — exit retry loop
@@ -10407,12 +10844,13 @@ async function handleMessage(request, sender) {
     // Clean up saved state (will re-save if another pause occurs)
     await chrome.storage.session.remove([resumeStateKey]);
 
-    return await runExplorationLoop(
-      resumeState.explorePlan,
-      resumeState.tabId,
+    return await runExploreMissionWithLifecycle({
+      explorePlan: resumeState.explorePlan,
+      tabId: resumeState.tabId,
       token,
       resumeState,
-    );
+      fallbackPrompt: resumeState?.originalPrompt || resumeState?.missionContext?.originalPrompt || resumeState?.explorePlan?.goal,
+    });
   }
 
   // ── SEMANTIC SCRAPE: On-demand semantic analysis of any tab ──
