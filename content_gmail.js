@@ -78,10 +78,73 @@ function dispatchKeySequence(target, keyInfo) {
 function getFirstVisible(root, selectors) {
   if (!root) return null;
   for (const selector of selectors) {
+    if (root.matches?.(selector) && isVisible(root)) {
+      return root;
+    }
     const field = Array.from(root.querySelectorAll(selector)).find(isVisible);
     if (field) return field;
   }
   return null;
+}
+
+function normalizeMatchText(value) {
+  return String(value || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function matchesAnyPattern(value, patterns) {
+  const normalized = normalizeMatchText(value);
+  return patterns.some(pattern => normalized.includes(pattern));
+}
+
+function getElementMatchText(el) {
+  if (!el) return '';
+  return [
+    el.getAttribute?.('aria-label'),
+    el.getAttribute?.('title'),
+    el.getAttribute?.('data-tooltip'),
+    el.textContent,
+  ].filter(Boolean).join(' ');
+}
+
+function getFieldByLabel(root, labelPatterns, selectors) {
+  if (!root?.querySelectorAll) return null;
+
+  const labels = Array.from(root.querySelectorAll('label, span, div, p, strong')).filter(isVisible);
+  for (const label of labels) {
+    if (!matchesAnyPattern(label.textContent || '', labelPatterns)) continue;
+
+    const forId = label.getAttribute('for');
+    if (forId) {
+      const escapedId = window.CSS?.escape ? window.CSS.escape(forId) : forId;
+      const linkedField = root.querySelector(`#${escapedId}`);
+      if (linkedField && isVisible(linkedField)) return linkedField;
+    }
+
+    const container = label.closest('label, [role="group"], form, section, article, main, div') || label.parentElement;
+    const field = getFirstVisible(container || root, selectors);
+    if (field) return field;
+  }
+
+  return null;
+}
+
+function getComposeRootForField(field) {
+  if (!field?.closest) return document;
+  return field.closest(
+    'div[role="dialog"], form, main, section, article, [data-compose-root], [aria-label*="compose" i], [aria-label*="message" i]'
+  ) || document;
+}
+
+function fillTextLikeField(field, value) {
+  if (!field) return;
+  if (field.isContentEditable || field.getAttribute('contenteditable') === 'true') {
+    setEditableText(field, value);
+    return;
+  }
+  setNativeValue(field, value);
 }
 
 async function commitRecipientField(field) {
@@ -92,15 +155,29 @@ async function commitRecipientField(field) {
 }
 
 function getSubjectField(root = document) {
-  return getFirstVisible(root, ['input[name="subjectbox"]']);
+  const selectors = [
+    'input[name="subjectbox"]',
+    'input[aria-label*="subject" i]',
+    'input[placeholder*="subject" i]',
+    'input[name*="subject" i]',
+  ];
+  return getFirstVisible(root, selectors) ||
+    getFieldByLabel(root, ['subject', 'subject line'], selectors);
 }
 
 function getBodyField(root = document) {
-  return getFirstVisible(root, [
+  const selectors = [
     'div[aria-label="Message Body"]',
+    'div[aria-label*="Message Body" i]',
+    'div[aria-label*="Compose body" i]',
     '.Am.Al.editable[role="textbox"]',
+    '[g_editable="true"][role="textbox"]',
     '[role="textbox"][contenteditable="true"]',
-  ]);
+    '[contenteditable="true"][aria-label*="message" i]',
+    '[contenteditable="true"][aria-label*="body" i]',
+  ];
+  return getFirstVisible(root, selectors) ||
+    getFieldByLabel(root, ['message body', 'compose body', 'body', 'message'], selectors);
 }
 
 function getComposeDialog() {
@@ -118,12 +195,21 @@ function getComposeButton() {
     'div[role="button"][gh="cm"]',
     'div[role="button"][data-tooltip*="Compose" i]',
     'div[role="button"][aria-label*="Compose" i]',
+    'button[aria-label*="Compose" i]',
   ];
   for (const selector of selectors) {
     const button = Array.from(document.querySelectorAll(selector)).find(isVisible);
     if (button) return button;
   }
-  return null;
+  return Array.from(document.querySelectorAll('button, [role="button"], [tabindex], [aria-label], [data-tooltip]'))
+    .find(el => isVisible(el) && matchesAnyPattern(getElementMatchText(el), [
+      'compose',
+      'new message',
+      'new email',
+      'write message',
+      'write email',
+      'draft email',
+    ])) || null;
 }
 
 function getToField(root = document) {
@@ -134,10 +220,17 @@ function getToField(root = document) {
     'textarea[aria-label*="Recipients" i]',
     'div[aria-label*="To recipients" i] input',
     'div[aria-label*="To recipients" i] textarea',
+    'input[aria-label*="To" i]',
+    'textarea[aria-label*="To" i]',
+    '[role="combobox"][aria-label*="To" i]',
+    '[role="combobox"][aria-label*="Recipients" i]',
+    '[contenteditable="true"][aria-label*="To" i]',
+    '[contenteditable="true"][aria-label*="Recipients" i]',
     'input[name="to"]',
     'textarea[name="to"]',
   ];
-  return getFirstVisible(root, selectors);
+  return getFirstVisible(root, selectors) ||
+    getFieldByLabel(root, ['to', 'recipients', 'recipient'], selectors);
 }
 
 function getComposeSurface() {
@@ -146,10 +239,13 @@ function getComposeSurface() {
     return { mode: 'dialog', root: dialog };
   }
 
-  const subjectField = getSubjectField(document);
-  const bodyField = getBodyField(document);
-  if (subjectField || bodyField) {
-    return { mode: 'page', root: document };
+  const fields = [
+    getToField(document),
+    getSubjectField(document),
+    getBodyField(document),
+  ].filter(Boolean);
+  if (fields.length > 0) {
+    return { mode: 'page', root: getComposeRootForField(fields[0]) };
   }
 
   return null;
@@ -228,9 +324,30 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
     return;
   }
 
+  if (request.type === 'gmail_open_compose_surface') {
+    handleGmailComposeOpenOnly()
+      .then(sendResponse)
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (request.type === 'gmail_open_reply_surface') {
+    handleGmailReplyOpenOnly()
+      .then(sendResponse)
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (request.type === 'gmail_open_first_and_reply_surface') {
+    handleOpenFirstAndReplySurface(request.data)
+      .then(sendResponse)
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
   // ── Gmail Compose: Fill compose window with AI draft ─────
   if (request.type === 'gmail_compose') {
-    handleGmailCompose(request.data)
+    handleGmailComposeOpenOnly()
       .then(sendResponse)
       .catch(err => sendResponse({ success: false, error: err.message }));
     return true;
@@ -238,7 +355,7 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
 
   // ── Gmail Reply: Fill reply box with AI draft ────────────
   if (request.type === 'gmail_reply') {
-    handleGmailReply(request.data)
+    handleGmailReplyOpenOnly()
       .then(sendResponse)
       .catch(err => sendResponse({ success: false, error: err.message }));
     return true;
@@ -248,7 +365,7 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
   // Agent searched Gmail (via URL navigation), now clicks the first
   // thread and pre-fills the reply box. NEVER clicks Send.
   if (request.type === 'gmail_open_first_and_reply') {
-    handleOpenFirstAndReply(request.data)
+    handleOpenFirstAndReplySurface(request.data)
       .then(sendResponse)
       .catch(err => sendResponse({ success: false, error: err.message }));
     return true;
@@ -311,6 +428,29 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
 // Opens a new compose window and fills To, Subject, Body.
 // NEVER clicks Send — the user always sends manually.
 
+async function handleGmailComposeOpenOnly() {
+  let composeSurface = await waitForElement(() => getComposeSurface(), 1500, 100);
+
+  if (!composeSurface) {
+    const composeBtn = getComposeButton();
+    if (!composeBtn) {
+      return { success: false, error: 'Compose button not found. Are you on Gmail?' };
+    }
+    composeBtn.click();
+    composeSurface = await waitForElement(() => getComposeSurface(), 8000, 100);
+  }
+
+  if (!composeSurface?.root) {
+    return { success: false, error: 'Compose window did not open in Gmail.' };
+  }
+
+  return {
+    success: true,
+    openedSurface: true,
+    composeSurface: composeSurface.mode,
+  };
+}
+
 async function handleGmailCompose(data) {
   const { to, subject, body } = data || {};
 
@@ -335,7 +475,7 @@ async function handleGmailCompose(data) {
     const toField = await waitForElement(() => getToField(composeRoot), 4000, 100);
     if (toField) {
       toField.focus();
-      setNativeValue(toField, to);
+      fillTextLikeField(toField, to);
       await wait(150);
       await commitRecipientField(toField);
       await wait(150);
@@ -353,7 +493,7 @@ async function handleGmailCompose(data) {
     );
     if (subjectField) {
       subjectField.focus();
-      setNativeValue(subjectField, subject);
+      fillTextLikeField(subjectField, subject);
     }
   }
 
@@ -379,6 +519,59 @@ async function handleGmailCompose(data) {
 // ── Gmail Reply Handler ──────────────────────────────────────
 // Clicks the reply button on the current email and fills the body.
 // NEVER clicks Send — the user always sends manually.
+
+async function handleGmailReplyOpenOnly() {
+  let replyBtn = null;
+
+  const tooltipBtns = document.querySelectorAll('[data-tooltip="Reply"]');
+  if (tooltipBtns.length) replyBtn = tooltipBtns[tooltipBtns.length - 1];
+
+  if (!replyBtn) {
+    const ariaBtns = document.querySelectorAll('[aria-label="Reply"], [aria-label="Reply to sender"]');
+    if (ariaBtns.length) replyBtn = ariaBtns[ariaBtns.length - 1];
+  }
+
+  if (!replyBtn) {
+    const inlineReplyLinks = document.querySelectorAll('.ams span, .ams a, .ams div');
+    for (const el of inlineReplyLinks) {
+      if ((el.textContent || '').trim().toLowerCase() === 'reply') {
+        replyBtn = el;
+        break;
+      }
+    }
+  }
+
+  if (!replyBtn) {
+    const allClickables = document.querySelectorAll('span[role="link"], td[role="link"], div[role="button"], span.ams, [role="button"]');
+    for (const el of allClickables) {
+      const text = (el.textContent || '').trim();
+      if (text === 'Reply' || text === 'Reply all') {
+        replyBtn = el;
+        break;
+      }
+    }
+  }
+
+  if (!replyBtn) {
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT, {
+      acceptNode(node) {
+        const text = (node.textContent || '').trim();
+        if (text === 'Reply' && node.children.length === 0 && node.offsetWidth > 0) {
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        return NodeFilter.FILTER_SKIP;
+      }
+    });
+    if (walker.nextNode()) replyBtn = walker.currentNode;
+  }
+
+  if (!replyBtn) {
+    return { success: false, error: 'Reply button not found. Is an email open?' };
+  }
+  replyBtn.click();
+  await new Promise(r => setTimeout(r, 1500));
+  return { success: true, openedSurface: true };
+}
 
 async function handleGmailReply(data) {
   const { body } = data || {};
@@ -498,6 +691,47 @@ async function handleGmailReply(data) {
 // Clicks the first email thread in the results list, waits for it
 // to open, then pre-fills the reply box with the AI-drafted body.
 // NEVER clicks Send — the user always sends manually.
+
+async function handleOpenFirstAndReplySurface(data) {
+  const { searchQuery } = data || {};
+  let threadRows = document.querySelectorAll('tr.zA');
+  for (let attempt = 0; attempt < 3 && !threadRows.length; attempt++) {
+    await new Promise(r => setTimeout(r, 1500));
+    threadRows = document.querySelectorAll('tr.zA');
+  }
+
+  if (!threadRows.length) {
+    const roleLinks = document.querySelectorAll('[role="main"] [role="link"]');
+    if (!roleLinks.length) {
+      return { success: false, error: 'No email threads found in search results. Try refreshing Gmail.' };
+    }
+    roleLinks[0].click();
+    await new Promise(r => setTimeout(r, 2000));
+    return handleGmailReplyOpenOnly();
+  }
+
+  const queryRaw = (searchQuery || '').toLowerCase().replace(/^from:\s*/i, '');
+  const queryName = queryRaw.includes('@') ? queryRaw.split('@')[0] : queryRaw;
+  let bestMatch = null;
+
+  if (queryName) {
+    for (const row of threadRows) {
+      const senderEls = row.querySelectorAll('.yW span[email], .yX span[email], .zF, .y2, .bA4 span, .yP, .zF');
+      let senderInfo = '';
+      for (const el of senderEls) {
+        senderInfo += ` ${(el.getAttribute('email') || '').toLowerCase()} ${(el.getAttribute('name') || el.textContent || '').toLowerCase()}`;
+      }
+      if (senderInfo.trim() && (senderInfo.includes(queryName) || senderInfo.includes(queryRaw))) {
+        bestMatch = row;
+        break;
+      }
+    }
+  }
+
+  (bestMatch || threadRows[0]).click();
+  await new Promise(r => setTimeout(r, 2000));
+  return handleGmailReplyOpenOnly();
+}
 
 async function handleOpenFirstAndReply(data) {
   const { replyBody, searchQuery } = data || {};

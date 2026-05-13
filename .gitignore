@@ -4,7 +4,10 @@ playwright-report/
 .playwright/
 dist/
 tests/
+tmp/
+*.log
 *.env
 *.env.*
 .DS_Store
 GEMINI.md
+CLAUDE.md

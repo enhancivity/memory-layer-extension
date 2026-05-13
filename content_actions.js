@@ -197,7 +197,27 @@
         return { success: true, value: '' };
       }
 
-      return { success: true, value: (el.innerText || '').trim().slice(0, 3000) };
+      const tagName = String(el.tagName || '').toLowerCase();
+      const text = String(el.innerText || el.textContent || '').trim().slice(0, 3000);
+      const value = (tagName === 'input' || tagName === 'textarea' || tagName === 'select')
+        ? String(el.value || '').trim().slice(0, 3000)
+        : '';
+      const attributes = {};
+      for (const attributeName of ['href', 'src', 'aria-label', 'title', 'placeholder', 'role', 'name', 'type', 'alt']) {
+        const attributeValue = el.getAttribute?.(attributeName);
+        if (attributeValue != null && attributeValue !== '') {
+          attributes[attributeName] = attributeValue;
+        }
+      }
+
+      return {
+        success: true,
+        value,
+        text,
+        observation: value || text || attributes['aria-label'] || attributes.title || '(empty element)',
+        tagName,
+        attributes,
+      };
     },
 
     highlight(step) {

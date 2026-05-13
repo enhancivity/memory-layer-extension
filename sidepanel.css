@@ -210,6 +210,9 @@ h2 {
 
 /* ── Context Strip ────────────────────────────────────────── */
 .context-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   padding: 8px 16px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.03);
   flex-shrink: 0;
@@ -225,6 +228,34 @@ h2 {
   border: 1px solid rgba(99, 102, 241, 0.12);
   letter-spacing: 0.5px;
   text-transform: uppercase;
+}
+
+.context-action-btn {
+  margin-left: auto;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
+  color: #d8d8e6;
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease, transform 0.2s ease;
+}
+
+.context-action-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  transform: translateY(-1px);
+}
+
+.context-action-btn[data-supported="true"] {
+  background: rgba(99, 102, 241, 0.18);
+  border-color: rgba(99, 102, 241, 0.28);
+  color: #aeb3ff;
 }
 
 /* ── Chat Area ────────────────────────────────────────────── */

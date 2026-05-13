@@ -200,6 +200,7 @@ h2 {
   text-align: center;
   line-height: 1.4;
 }
+.error-message[data-tone="info"] { color: #a5b4fc; }
 .error-message:empty { display: none; }
 
 .success-message {
@@ -281,6 +282,9 @@ h2 {
 
 /* ── Context Strip ────────────────────────────────────────── */
 .context-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   padding: 8px 20px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.03);
   flex-shrink: 0;
@@ -296,6 +300,34 @@ h2 {
   border: 1px solid rgba(99, 102, 241, 0.12);
   letter-spacing: 0.5px;
   text-transform: uppercase;
+}
+
+.context-action-btn {
+  margin-left: auto;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
+  color: #d8d8e6;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease, transform 0.2s ease;
+}
+
+.context-action-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  transform: translateY(-1px);
+}
+
+.context-action-btn[data-supported="true"] {
+  background: rgba(99, 102, 241, 0.18);
+  border-color: rgba(99, 102, 241, 0.28);
+  color: #aeb3ff;
 }
 
 /* ── CHAT AREA ─────────────────────────────────────────────── */
@@ -424,6 +456,7 @@ h2 {
   border: 1px solid rgba(255, 255, 255, 0.06);
   border-radius: 24px;
   padding: 4px 4px 4px 18px;
+  gap: 8px;
   transition: border-color 0.25s, box-shadow 0.25s;
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
@@ -473,6 +506,45 @@ h2 {
 }
 .send-btn:disabled { cursor: default; }
 .send-btn:disabled:not(.active) { opacity: 0.3; }
+
+.voice-btn {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.04);
+  color: #6b6b76;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.2s ease;
+}
+.voice-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #c0c0cc;
+}
+.voice-btn.recording {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+  box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.2), 0 0 16px rgba(239, 68, 68, 0.16);
+  animation: voicePulse 1.4s ease-in-out infinite;
+}
+.voice-btn.requesting {
+  background: rgba(99, 102, 241, 0.18);
+  color: #a5b4fc;
+  box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.2), 0 0 16px rgba(99, 102, 241, 0.16);
+}
+.voice-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.3;
+}
+
+@keyframes voicePulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.06); }
+}
 
 /* ── Task List ────────────────────────────────────────────── */
 .task-list {

@@ -255,6 +255,40 @@
     };
   }
 
+  function extractReadMeaningfulAttributes(el) {
+    if (!el || typeof el.getAttribute !== 'function') return {};
+
+    const attributeNames = ['href', 'src', 'aria-label', 'title', 'placeholder', 'role', 'name', 'type', 'alt'];
+    const attributes = {};
+    for (const attributeName of attributeNames) {
+      const attributeValue = el.getAttribute(attributeName);
+      if (attributeValue != null && attributeValue !== '') {
+        attributes[attributeName] = attributeValue;
+      }
+    }
+    return attributes;
+  }
+
+  function buildReadResult(el, semanticId = null) {
+    const tagName = String(el?.tagName || '').toLowerCase();
+    const text = String(el?.innerText || el?.textContent || '').trim().slice(0, 5000);
+    const value = (tagName === 'input' || tagName === 'textarea' || tagName === 'select')
+      ? String(el?.value || '').trim().slice(0, 5000)
+      : '';
+    const attributes = extractReadMeaningfulAttributes(el);
+    const observation = value || text || attributes['aria-label'] || attributes.title || '(empty element)';
+
+    return {
+      success: true,
+      semanticId,
+      observation,
+      text,
+      value,
+      tagName,
+      attributes,
+    };
+  }
+
   function normalizeSessionActionHistoryEntry(entry = {}) {
     return {
       step: Number.isFinite(entry.step) ? entry.step : null,
@@ -1321,7 +1355,7 @@
 
   const EXPLORE_ACTIONS = {
 
-    click_by_sid({ target, consentApproved }) {
+    async click_by_sid({ target, consentApproved }) {
       if (!target) return { success: false, error: 'No semantic ID provided for click' };
 
       const el = findBySid(target);
@@ -1392,6 +1426,31 @@
         };
       }
 
+      const MENU_SELECTORS = '[role="menu"], [role="listbox"], [role="dialog"], [aria-expanded="true"], [class*="dropdown"], [class*="popover"], [class*="menu-panel"], [class*="Popover"], [class*="Dropdown"], [class*="flyout"], [class*="Flyout"]';
+      const captureClickSignals = () => ({
+        url: window.location.href,
+        menuCount: document.querySelectorAll(MENU_SELECTORS).length,
+        expanded: readVerificationStateValue(el, 'aria-expanded'),
+        parentText: String(el.parentElement?.innerText || el.parentElement?.textContent || '').trim().slice(0, 300),
+      });
+      const clickSignalsChanged = (before, after) => {
+        if (!before || !after) return false;
+        if (before.url !== after.url) return true;
+        if (before.menuCount !== after.menuCount) return true;
+        if (before.expanded !== after.expanded) return true;
+        return normalizeVerificationText(before.parentText) !== normalizeVerificationText(after.parentText);
+      };
+      const isLikelyMenuTrigger = (() => {
+        const ariaHasPopup = (el.getAttribute('aria-haspopup') || '').toLowerCase();
+        const role = (el.getAttribute('role') || '').toLowerCase();
+        return (
+          ['menu', 'listbox', 'dialog', 'true'].includes(ariaHasPopup) ||
+          el.hasAttribute('aria-expanded') ||
+          !!el.getAttribute('aria-controls') ||
+          role === 'menuitem'
+        );
+      })();
+
       // Scroll into view first
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
 
@@ -1400,24 +1459,70 @@
       el.style.outline = '2px solid #6366f1';
       setTimeout(() => { el.style.outline = origOutline; }, 1500);
 
-      // Capture DOM state before click to detect dropdown/menu appearance
-      const MENU_SELECTORS = '[role="menu"], [role="listbox"], [role="dialog"], [aria-expanded="true"], [class*="dropdown"], [class*="popover"], [class*="menu-panel"], [class*="Popover"], [class*="Dropdown"], [class*="flyout"], [class*="Flyout"]';
-      const visibleElementsBefore = document.querySelectorAll(MENU_SELECTORS).length;
+      const clickSignalsBefore = captureClickSignals();
 
       el.click();
+
+      await new Promise(resolve => setTimeout(resolve, 150));
+
+      let clickSignalsAfter = captureClickSignals();
+      let activationMethod = 'click';
+
+      if (!clickSignalsChanged(clickSignalsBefore, clickSignalsAfter) && isLikelyMenuTrigger) {
+        const rect = el.getBoundingClientRect();
+        const pointerInit = {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          button: 0,
+          buttons: 1,
+          clientX: rect.left + Math.min(rect.width / 2, 12),
+          clientY: rect.top + Math.min(rect.height / 2, 12),
+        };
+
+        try {
+          el.focus({ preventScroll: true });
+        } catch {}
+
+        try { el.dispatchEvent(new PointerEvent('pointerdown', pointerInit)); } catch {}
+        try { el.dispatchEvent(new MouseEvent('mousedown', pointerInit)); } catch {}
+        try { el.dispatchEvent(new PointerEvent('pointerup', { ...pointerInit, buttons: 0 })); } catch {}
+        try { el.dispatchEvent(new MouseEvent('mouseup', { ...pointerInit, buttons: 0 })); } catch {}
+        try { el.dispatchEvent(new MouseEvent('click', pointerInit)); } catch {}
+
+        await new Promise(resolve => setTimeout(resolve, 150));
+        clickSignalsAfter = captureClickSignals();
+        activationMethod = 'pointer_fallback';
+      }
+
+      if (!clickSignalsChanged(clickSignalsBefore, clickSignalsAfter) && isLikelyMenuTrigger) {
+        const keyInit = { bubbles: true, cancelable: true, composed: true, key: 'Enter', code: 'Enter', keyCode: 13, which: 13 };
+        try {
+          el.focus({ preventScroll: true });
+        } catch {}
+        try { el.dispatchEvent(new KeyboardEvent('keydown', keyInit)); } catch {}
+        try { el.dispatchEvent(new KeyboardEvent('keypress', keyInit)); } catch {}
+        try { el.dispatchEvent(new KeyboardEvent('keyup', keyInit)); } catch {}
+
+        await new Promise(resolve => setTimeout(resolve, 150));
+        clickSignalsAfter = captureClickSignals();
+        if (clickSignalsChanged(clickSignalsBefore, clickSignalsAfter)) {
+          activationMethod = 'keyboard_enter_fallback';
+        }
+      }
 
       // Read what's nearby after click for observation
       const parentText = (el.parentElement?.innerText || '').trim().slice(0, 300);
 
       // Quick synchronous check — did a menu appear immediately?
-      const visibleElementsAfter = document.querySelectorAll(MENU_SELECTORS).length;
-      const menuAppeared = visibleElementsAfter > visibleElementsBefore;
+      const menuAppeared = clickSignalsAfter.menuCount > clickSignalsBefore.menuCount || clickSignalsAfter.expanded !== clickSignalsBefore.expanded;
       const menuHint = menuAppeared ? ' A dropdown/menu appeared after clicking.' : '';
 
       return {
         success: true,
-        observation: `Clicked "${(el.innerText || el.textContent || '').trim().slice(0, 100)}".${menuHint} Nearby text: ${parentText}`,
+        observation: `Clicked "${(el.innerText || el.textContent || '').trim().slice(0, 100)}" via ${activationMethod}.${menuHint} Nearby text: ${parentText}`,
         menuAppeared,
+        activationMethod,
       };
     },
 
@@ -1433,8 +1538,7 @@
         };
       }
 
-      const text = (el.innerText || el.textContent || '').trim().slice(0, 5000);
-      return { success: true, observation: text || '(empty element)' };
+      return buildReadResult(el, target);
     },
 
     async type_text({ target, value, submitKey }) {

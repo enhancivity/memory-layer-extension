@@ -89,6 +89,75 @@ let agentProgressState = null;
 let replayActivityState = null;
 let activeMissionRunId = 0;
 const missionAbortResolvers = new Set();
+let popupVoiceInputController = null;
+
+function setComposerMessage(message, tone = 'error') {
+  const mainError = document.getElementById('main-error');
+  if (!mainError) return;
+  if (!message) {
+    mainError.textContent = '';
+    delete mainError.dataset.tone;
+    return;
+  }
+  mainError.textContent = message;
+  if (tone === 'info') {
+    mainError.dataset.tone = 'info';
+  } else {
+    delete mainError.dataset.tone;
+  }
+}
+
+function syncPromptComposer() {
+  const submitBtn = document.getElementById('submit-btn');
+  const promptInput = document.getElementById('prompt-input');
+  if (!submitBtn || !promptInput) return;
+  const hasText = promptInput.value.trim().length > 0;
+  submitBtn.disabled = !hasText;
+  submitBtn.classList.toggle('active', hasText);
+}
+
+function initVoiceInput() {
+  const voiceBtn = document.getElementById('voice-btn');
+  const promptInput = document.getElementById('prompt-input');
+  const mainError = document.getElementById('main-error');
+
+  if (!voiceBtn || !promptInput) return;
+
+  if (!globalThis.EnhancivityVoiceInput?.createController) {
+    voiceBtn.disabled = true;
+    voiceBtn.dataset.voiceState = 'unsupported';
+    voiceBtn.setAttribute('aria-label', 'Voice input unavailable');
+    voiceBtn.title = 'Voice input is unavailable in this browser.';
+    return;
+  }
+
+  popupVoiceInputController?.destroy?.();
+  popupVoiceInputController = globalThis.EnhancivityVoiceInput.createController({
+    button: voiceBtn,
+    input: promptInput,
+    useCaptureWindow: false,
+    onError(message) {
+      setComposerMessage(message, 'error');
+    },
+    onStateChange({ state }) {
+      if (state === 'requesting') {
+        setComposerMessage('Chrome is requesting microphone access. If you do not see a prompt, check the browser toolbar.', 'info');
+        return;
+      }
+      if (state === 'listening') {
+        setComposerMessage('Listening... speak now.', 'info');
+        return;
+      }
+      if (state === 'processing') {
+        setComposerMessage('Transcribing your voice into the prompt...', 'info');
+        return;
+      }
+      if (mainError?.dataset?.tone === 'info') {
+        setComposerMessage('');
+      }
+    },
+  });
+}
 
 function getReplayActivityLabel(progress) {
   if (!progress?.active) return '';
@@ -177,6 +246,14 @@ function waitForExplorationOutcome(runId, timeoutMs = 600000) {
     let timeout = null;
     let resultListener = null;
 
+    const armTimeout = () => {
+      if (timeout) clearTimeout(timeout);
+      timeout = setTimeout(
+        () => finish({ success: false, error: 'Exploration timed out after 10 minutes without progress.' }),
+        timeoutMs
+      );
+    };
+
     const cleanup = () => {
       if (settled) return;
       settled = true;
@@ -193,19 +270,30 @@ function waitForExplorationOutcome(runId, timeoutMs = 600000) {
     const abortResolver = () => finish({ cancelled: true });
     missionAbortResolvers.add(abortResolver);
 
-    timeout = setTimeout(() => finish({ success: false, error: 'Exploration timed out after 10 minutes.' }), timeoutMs);
+    armTimeout();
 
     resultListener = (changes, areaName) => {
       if (!isMissionRunActive(runId)) {
         finish({ cancelled: true });
         return;
       }
-      if (areaName !== 'session' || !changes.explorationResult) return;
-      finish(changes.explorationResult.newValue);
+      if (areaName !== 'session') return;
+      if (changes.explorationResult?.newValue) {
+        finish(changes.explorationResult.newValue);
+        return;
+      }
+
+      const progressTimestamp =
+        changes.agentProgress?.newValue?.timestamp ||
+        changes.explorationActive?.newValue?.lastProgressAt ||
+        changes.explorationActive?.newValue?.startedAt;
+      if (progressTimestamp) {
+        armTimeout();
+      }
     };
     chrome.storage.onChanged.addListener(resultListener);
 
-    chrome.storage.session.get(['explorationResult']).then(data => {
+    chrome.storage.session.get(['explorationResult', 'agentProgress', 'explorationActive']).then(data => {
       if (!isMissionRunActive(runId)) {
         finish({ cancelled: true });
         return;
@@ -213,6 +301,11 @@ function waitForExplorationOutcome(runId, timeoutMs = 600000) {
       if (data.explorationResult) {
         chrome.storage.session.remove(['explorationResult']).catch(() => {});
         finish(data.explorationResult);
+        return;
+      }
+
+      if (data.agentProgress?.timestamp || data.explorationActive?.lastProgressAt || data.explorationActive?.startedAt) {
+        armTimeout();
       }
     }).catch(() => {});
   });
@@ -337,6 +430,7 @@ async function initMainView() {
 
   // Sign out
   document.getElementById('sign-out-btn').addEventListener('click', async () => {
+    popupVoiceInputController?.stop?.({ suppressSync: true });
     await chrome.storage.local.clear();
     showView('auth-view');
     setupAuthHandlers();
@@ -357,15 +451,15 @@ async function initMainView() {
   // Input & send button interaction
   const submitBtn   = document.getElementById('submit-btn');
   const promptInput = document.getElementById('prompt-input');
+  const fillActionBtn = document.getElementById('fill-action-btn');
 
   // Highlight send button when text is entered
   promptInput.addEventListener('input', () => {
-    const hasText = promptInput.value.trim().length > 0;
-    submitBtn.disabled = !hasText;
-    submitBtn.classList.toggle('active', hasText);
+    syncPromptComposer();
   });
 
   submitBtn.addEventListener('click', () => handleSubmit());
+  fillActionBtn?.addEventListener('click', () => handleFillAction());
   promptInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
@@ -373,6 +467,9 @@ async function initMainView() {
     }
   });
 
+  initVoiceInput();
+  syncPromptComposer();
+  await refreshFillActionState();
   // Focus input on open
   promptInput.focus();
 }
@@ -398,10 +495,112 @@ function applyContext(site) {
   input.placeholder = PLACEHOLDERS[site] || PLACEHOLDERS.general;
 }
 
+function buildFillActionGoal() {
+  const input = document.getElementById('prompt-input');
+  const extraContext = input?.value?.trim() || '';
+  if (!extraContext) return 'Fill the visible form from my memory.';
+  return `Fill the visible form from my memory. Additional context: ${extraContext}`;
+}
+
+function buildFillCapabilityResultData(result = {}) {
+  return {
+    action_type: 'FILL_CAPABILITY_RESULT',
+    headline: result?.statusReport?.headline || 'Fill finished',
+    primary_content: result?.statusReport?.summary || result?.error || 'Fill finished.',
+    fill_capability_result: result,
+  };
+}
+
+async function refreshFillActionState() {
+  const fillActionBtn = document.getElementById('fill-action-btn');
+  if (!fillActionBtn) return;
+
+  fillActionBtn.dataset.supported = 'false';
+  fillActionBtn.title = 'Fill the visible form';
+
+  if (!currentTabId) return;
+
+  try {
+    const result = await sendToBackground('detect_form_fill_context', { tabId: currentTabId }, 15_000);
+    const supported = !!result?.supported;
+    fillActionBtn.dataset.supported = supported ? 'true' : 'false';
+    fillActionBtn.title = supported
+      ? 'Fill the visible form'
+      : 'No fillable form is visible right now. Click to check again.';
+  } catch {}
+}
+
+function renderFillCapabilityCard(container, data = {}) {
+  const fillResult = data.fill_capability_result || data;
+  const report = fillResult.statusReport || {};
+  const card = document.createElement('div');
+  card.className = 'action-card';
+
+  const headline = document.createElement('p');
+  headline.className = 'action-headline';
+  headline.textContent = data.headline || report.headline || 'Fill finished';
+  card.appendChild(headline);
+
+  const summary = document.createElement('p');
+  summary.className = 'action-summary';
+  summary.textContent = data.primary_content || report.summary || 'Visible fields are filled.';
+  card.appendChild(summary);
+
+  if (Array.isArray(report.uploadLabels) && report.uploadLabels.length > 0) {
+    const uploadNote = document.createElement('div');
+    uploadNote.className = 'action-preview';
+    uploadNote.textContent = `Manual upload required: ${report.uploadLabels.join(', ')}. Add the file yourself, then click Fill again to resume.`;
+    card.appendChild(uploadNote);
+  }
+
+  if (Array.isArray(report.outstandingLabels) && report.outstandingLabels.length > 0) {
+    const outstanding = document.createElement('p');
+    outstanding.className = 'action-rationale';
+    outstanding.textContent = `Still unresolved: ${report.outstandingLabels.join(', ')}.`;
+    card.appendChild(outstanding);
+  }
+
+  const validationMessage = fillResult?.completion?.validationIssues?.find((issue) => issue?.invalidMessage)?.invalidMessage;
+  if (validationMessage) {
+    const validation = document.createElement('p');
+    validation.className = 'action-rationale';
+    validation.textContent = `Validation issue: ${validationMessage}`;
+    card.appendChild(validation);
+  }
+
+  container.appendChild(card);
+}
+
+async function handleFillAction() {
+  popupVoiceInputController?.stop?.({ suppressSync: true });
+  const fillGoal = buildFillActionGoal();
+  setLoading(true);
+  setStage('Filling visible form...');
+
+  const result = await sendToBackground('trigger_fill_action', {
+    tabId: currentTabId,
+    userGoal: fillGoal,
+  }, 120_000);
+
+  setLoading(false);
+  setStage('');
+
+  if (!result?.success && !result?.partial) {
+    const errLabel = result?.errorType ? `[${result.errorType}] ` : '';
+    showError(errLabel + (result?.error || 'Fill failed. Please try again.'));
+    await refreshFillActionState();
+    return;
+  }
+
+  renderResults(buildFillCapabilityResultData(result));
+  await refreshFillActionState();
+}
+
 // ── Submit & Process ─────────────────────────────────────────
 
 async function handleSubmit() {
   const promptInput = document.getElementById('prompt-input');
+  popupVoiceInputController?.stop?.({ suppressSync: true });
   const userPrompt  = promptInput.value.trim();
   if (!userPrompt) return;
   const runId = beginMissionRun();
@@ -445,9 +644,7 @@ async function handleSubmit() {
   }
 
   promptInput.value = '';
-  // Reset send button state
-  document.getElementById('submit-btn').disabled = true;
-  document.getElementById('submit-btn').classList.remove('active');
+  syncPromptComposer();
 
   // FETCH_TASKS: pull from API and render inline
   if (res.data?.action_type === 'FETCH_TASKS') {
@@ -671,6 +868,8 @@ function renderResults(data) {
     renderTaskList(area, data.items || []);
   } else if (data.type === 'products') {
     renderProductList(area, data.items || []);
+  } else if (data.action_type === 'FILL_CAPABILITY_RESULT') {
+    renderFillCapabilityCard(area, data);
   } else if (data.action_type === 'TASK_DRAFT' && data.primary_content) {
     // Single task extracted from page — show structured card with Create button
     renderTaskDraft(area, data);

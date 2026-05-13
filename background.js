@@ -4,10 +4,19 @@
 console.log('[BG] ===== BACKGROUND v4.2 (variable-by-default) LOADED =====');
 importScripts('shared_site_registry.js');
 importScripts('destination_grounding.js');
+importScripts('explore_tab_utils.js');
 importScripts('explore_completion_utils.js');
+importScripts('execution_recovery.js');
+importScripts('semantic_browser_interface.js');
+importScripts('form_fill_capability.js');
 const SiteGrounding = globalThis.EnhancivitySiteRegistry;
 const DestinationGrounding = globalThis.EnhancivityDestinationGrounding;
+const ExploreTabUtils = globalThis.EnhancivityExploreTabUtils;
 const ExploreCompletionUtils = globalThis.EnhancivityExploreCompletionUtils;
+const ExecutionRecovery = globalThis.EnhancivityExecutionRecovery;
+const SemanticBrowserInterface = globalThis.EnhancivitySemanticBrowserInterface;
+const FormFillCapability = globalThis.EnhancivityFormFillCapability;
+globalThis.EnhancivitySemanticBrowserInterface = SemanticBrowserInterface || globalThis.EnhancivitySemanticBrowserInterface;
 // Responsibilities:
 //   1. Auth (email/password + Google OAuth)
 //   2. 3-Tier Memory caching (30-min TTL)
@@ -21,64 +30,13 @@ const ExploreCompletionUtils = globalThis.EnhancivityExploreCompletionUtils;
 const API_BASE = 'http://localhost:3001';
 const MEMORY_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const PROCESS_REQUEST_FETCH_TIMEOUT_MS = 20_000;
+const formFillSessions = new Map();
 
 // Allow content scripts to access chrome.storage.session (required for conversation persistence + exploration recovery)
 chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' });
 
-// --- URL Allowlist for Navigate Actions (v1 safety) ---
-
-const ALLOWED_DOMAINS = [
-  // Shopping (+ regional TLDs)
-  'amazon.com', 'amazon.co.uk', 'amazon.de', 'amazon.fr', 'amazon.ca', 'amazon.com.au',
-  'amazon.it', 'amazon.es', 'amazon.co.jp', 'amazon.in', 'amazon.com.br', 'amazon.nl',
-  'amazon.sg', 'amazon.se', 'amazon.pl', 'amazon.com.mx', 'amazon.ae', 'amazon.sa',
-  'ebay.com', 'ebay.co.uk', 'ebay.de', 'ebay.fr', 'ebay.ca', 'ebay.com.au', 'ebay.it', 'ebay.es',
-  'etsy.com', 'walmart.com', 'target.com', 'bestbuy.com', 'costco.com', 'newegg.com',
-  'aliexpress.com', 'wayfair.com', 'overstock.com', 'zappos.com', 'nordstrom.com', 'macys.com',
-  'ikea.com', 'homedepot.com',
-  // Travel (+ regional TLDs)
-  'expedia.com', 'expedia.de', 'expedia.co.uk', 'expedia.fr',
-  'kayak.com', 'kayak.de', 'kayak.co.uk', 'kayak.fr',
-  'skyscanner.net', 'skyscanner.de', 'skyscanner.com',
-  'booking.com', 'airbnb.com', 'hotels.com', 'priceline.com', 'tripadvisor.com',
-  // Jobs
-  'indeed.com', 'indeed.de', 'indeed.co.uk', 'indeed.fr',
-  'linkedin.com', 'glassdoor.com', 'glassdoor.de', 'monster.com', 'ziprecruiter.com',
-  // Freelance
-  'fiverr.com', 'upwork.com',
-  // Real estate
-  'zillow.com', 'rightmove.co.uk', 'redfin.com', 'realtor.com',
-  // Cars
-  'autotrader.com', 'cargurus.com', 'carmax.com',
-  // Productivity & communication
-  'mail.google.com', 'slack.com', 'notion.so', 'trello.com', 'asana.com',
-  'docs.google.com', 'drive.google.com', 'calendar.google.com',
-  'sheets.google.com', 'slides.google.com',
-  'outlook.live.com', 'outlook.office.com',
-  'excel.cloud.microsoft.com', 'word.new', 'powerpoint.new',
-  'office.com', 'office.live.com',
-  'github.com', 'youtube.com', 'twitter.com', 'x.com', 'reddit.com',
-  // Finance & payments
-  'wise.com', 'paypal.com', 'stripe.com', 'dashboard.stripe.com',
-  // Dev & infra
-  'platform.openai.com', 'openai.com', 'vercel.com', 'netlify.com', 'aws.amazon.com',
-  // Search
-  'google.com', 'google.de', 'google.co.uk', 'google.fr', 'bing.com',
-  // Social & marketplace
-  'craigslist.org', 'mercari.com', 'poshmark.com', 'depop.com', 'vinted.com', 'vinted.de', 'vinted.fr',
-  // Enhancivity
-  'enhancivity.com',
-];
-
 function isAllowedUrl(url) {
-  try {
-    const host = new URL(url).hostname.toLowerCase();
-    if (!isAllowedForExplore(url)) return false;
-    if (ALLOWED_DOMAINS.some(d => host === d || host.endsWith('.' + d))) return true;
-    return (SiteGrounding?.getAliasesForDomain?.(host) || []).length > 0;
-  } catch {
-    return false;
-  }
+  return isAllowedForExplore(url);
 }
 
 // --- BYOK: Retrieve user's own API key + provider + model preferences from local storage ---
@@ -452,6 +410,7 @@ function watchForLoginCompletion(tabId, resumeStateKey, token) {
 
         // Side panel persists — no re-injection needed for panel UI
 
+        // Resume the exploration loop
         await runExploreMissionWithLifecycle({
           explorePlan: resumeState.explorePlan,
           tabId,
@@ -724,6 +683,30 @@ async function upsertAgentMissionStepState(token, missionId, payload = {}) {
     return data?.step || null;
   } catch (err) {
     console.warn('[BG] Failed to upsert agent mission step:', err.message);
+    return null;
+  }
+}
+
+async function startMissionController(token, payload = {}) {
+  if (!token || !payload?.userRequest) return null;
+
+  try {
+    const res = await fetch(`${API_BASE}/api/agent/mission/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(payload),
+    });
+
+    if (!res.ok) {
+      const errorPayload = await res.json().catch(() => null);
+      console.warn('[BG] Mission controller bootstrap failed:', errorPayload?.error || `HTTP ${res.status}`);
+      return null;
+    }
+
+    const data = await res.json().catch(() => null);
+    return data?.success ? data : null;
+  } catch (err) {
+    console.warn('[BG] Mission controller bootstrap failed:', err.message);
     return null;
   }
 }
@@ -1129,6 +1112,94 @@ const SEARCH_URLS = {
   google_web:  (q) => `https://www.google.com/search?q=${encodeURIComponent(q)}`,
   bing:        (q) => `https://www.bing.com/search?q=${encodeURIComponent(q)}`,
 };
+
+function isFlightSearchPrompt(prompt = '') {
+  const lower = String(prompt || '').toLowerCase();
+  if (!lower) return false;
+
+  return (
+    /\b(flight|flights|airfare|plane ticket|plane tickets|air ticket|air tickets|airline ticket|airline tickets)\b/.test(lower) ||
+    (/\b(ticket|tickets)\b/.test(lower) && /\b(fly|flying|airport|departure|arrival|air)\b/.test(lower)) ||
+    /\b(from)\b[\s\S]{0,80}\b(to)\b[\s\S]{0,80}\b(tomorrow|today|tonight|morning|afternoon|evening|am|pm|\d{1,2}[:.]\d{2})\b/.test(lower)
+  );
+}
+
+function inferUrlMissionVertical(url = '') {
+  const lower = String(url || '').toLowerCase();
+  if (!lower) return 'general';
+
+  if (/google\.com\/travel\/flights|kayak|skyscanner|expedia|booking\.com|airbnb|hotels\.com|priceline|tripadvisor/.test(lower)) {
+    return 'travel';
+  }
+
+  if (/amazon|ebay|etsy|walmart|target|bestbuy|costco|newegg|wayfair|otto|aliexpress|zappos|nordstrom|macys|ikea|homedepot|craigslist|mercari|poshmark|depop|vinted/.test(lower)) {
+    return 'shopping';
+  }
+
+  return 'general';
+}
+
+function buildTravelFlightExploreResponse(userPrompt, data = {}) {
+  const existingPlan = data?.explore_plan && typeof data.explore_plan === 'object'
+    ? data.explore_plan
+    : {};
+
+  const maxSteps = Number.isFinite(Number(existingPlan.maxSteps))
+    ? Math.max(Number(existingPlan.maxSteps), 8)
+    : 8;
+  const creditBudget = Number.isFinite(Number(existingPlan.creditBudget))
+    ? Math.max(Number(existingPlan.creditBudget), 6)
+    : 6;
+
+  return {
+    ...data,
+    action_type: 'EXPLORE',
+    headline: 'Find Budget Flights',
+    rationale: 'This is a travel mission, so I should start on flight search providers instead of treating the current shopping page like a product search.',
+    primary_content: 'I’ll start on Google Flights, then compare the best budget options against other travel sellers such as Kayak or Skyscanner.',
+    consent_level: 'auto',
+    explore_plan: {
+      ...existingPlan,
+      goal: userPrompt,
+      strategy: 'Open Google Flights for the requested route first, then verify the best budget options against other flight sellers such as Kayak or Skyscanner before concluding.',
+      maxSteps,
+      creditBudget,
+      startAction: {
+        type: 'navigate',
+        value: SEARCH_URLS.google_flights(userPrompt),
+        description: 'Open Google Flights for this trip',
+      },
+    },
+  };
+}
+
+function normalizeTravelRoutingResponse(userPrompt, currentUrl, data = {}) {
+  if (!isFlightSearchPrompt(userPrompt)) return data;
+
+  const actionType = String(data?.action_type || '').trim().toUpperCase();
+  if (!actionType) return data;
+
+  if (actionType === 'ORCHESTRATE') {
+    return buildTravelFlightExploreResponse(userPrompt, data);
+  }
+
+  if (actionType !== 'EXPLORE') return data;
+
+  const startAction = data?.explore_plan?.startAction || null;
+  const startUrl = String(startAction?.value || startAction?.target || '');
+  const alreadyTravelSeeded = String(startAction?.type || '').toLowerCase() === 'navigate' &&
+    inferUrlMissionVertical(startUrl) === 'travel';
+
+  if (alreadyTravelSeeded) return data;
+
+  const currentVertical = inferUrlMissionVertical(currentUrl);
+  const startType = String(startAction?.type || '').toLowerCase();
+  if (currentVertical === 'shopping' || startType === 'scrape_page' || startType === 'click_element') {
+    return buildTravelFlightExploreResponse(userPrompt, data);
+  }
+
+  return data;
+}
 
 // Universal semantic scraper — replaces all site-specific scrapers
 const SEMANTIC_SCRAPER = 'content_search_semantic.js';
@@ -2006,7 +2077,16 @@ async function waitForDomChange(tabId, baseline, maxWaitMs = 2000, intervalMs = 
 // Wraps chrome.tabs.sendMessage in Promise.race against a timeout.
 // Prevents orphaned async handlers (type_text, press_key, wait) from
 // hanging forever when a SPA re-render kills the content script mid-execution.
-const RESPONSE_TIMEOUT_MS = 15000; // 15s — covers type_text 3-tier cascade + wait action
+const RESPONSE_TIMEOUT_MS = 15000;
+
+function deriveResponseTimeoutMs(message = {}) {
+  const actionType = String(message?.actionType || message?.type || '').toLowerCase();
+  if (actionType === 'take_snapshot') return 30000;
+  if (['click_element', 'type_text', 'fill_field', 'select_option', 'read_element'].includes(actionType)) {
+    return 25000;
+  }
+  return RESPONSE_TIMEOUT_MS;
+}
 
 async function sendWithTimeout(tabId, message, timeoutMs = RESPONSE_TIMEOUT_MS) {
   return Promise.race([
@@ -2130,9 +2210,11 @@ async function safeSendMessage(tabId, message, scriptFile = 'content_explore.js'
     return (err?.message || '').includes('RESPONSE_TIMEOUT');
   }
 
+  const responseTimeoutMs = deriveResponseTimeoutMs(message);
+
   // Attempt 1: send with timeout protection (prevents orphaned async handler hangs)
   try {
-    const result = await sendWithTimeout(tabId, message);
+    const result = await sendWithTimeout(tabId, message, responseTimeoutMs);
     if (result !== undefined) return result;
     // undefined = no listener caught it — fall through to re-inject
   } catch (err) {
@@ -2157,7 +2239,7 @@ async function safeSendMessage(tabId, message, scriptFile = 'content_explore.js'
 
   // Attempt 2: retry with timeout protection
   try {
-    const result = await sendWithTimeout(tabId, message);
+    const result = await sendWithTimeout(tabId, message, responseTimeoutMs);
     if (result !== undefined) return result;
     return { success: false, error: 'No response after re-injection', errorType: 'NO_RESPONSE' };
   } catch (retryErr) {
@@ -2344,7 +2426,6 @@ async function probeAndHealSkill(skillId, domain, token) {
         method = d.method;
         break;
       }
-
       if (d.method === 'probe_search_input' && d.formAction && d.paramName) {
         let base = d.formAction;
         if (base.startsWith('/')) base = probe.origin + base;
@@ -2744,8 +2825,8 @@ function simpleHash(str) {
 }
 
 const CHAT_COMPLETION_MAX_WAIT_MS = 20000;
-const CHAT_COMPLETION_POLL_INTERVAL_MS = 1200;
-const CHAT_COMPLETION_STABLE_READS = 2;
+const CHAT_COMPLETION_POLL_INTERVAL_MS = 800;
+const CHAT_COMPLETION_STABLE_READS = 1;
 
 function getRecentSubmittedChatText(stepLog = [], currentAction = null) {
   const normalizeSubmitted = ExploreCompletionUtils?.normalizeSubmittedChatText;
@@ -3316,16 +3397,504 @@ async function updateExplorationProgress(step, total, description, status, phase
   }).catch(() => {});
 }
 
+function enrichSnapshotWithBrowserInterface(snapshot, context = {}) {
+  try {
+    return SemanticBrowserInterface?.enrichSnapshot?.(snapshot || {}, context) || snapshot;
+  } catch (err) {
+    console.warn('[SBI] Snapshot enrichment failed:', err.message);
+    return snapshot;
+  }
+}
+
+function buildBrowserActionEnvelope(action, context = {}) {
+  try {
+    return SemanticBrowserInterface?.buildActionEnvelope?.(action || {}, context) || null;
+  } catch (err) {
+    console.warn('[SBI] Action envelope creation failed:', err.message);
+    return null;
+  }
+}
+
+const SBI_MIGRATED_ACTION_TYPES = new Set(['click', 'fill', 'read', 'navigate', 'wait', 'assert', 'switch_tab']);
+const SBI_TARGETED_ACTION_TYPES = new Set(['click', 'fill', 'read']);
+
+function normalizeActionForSbiExecution(action = {}) {
+  const rawAction = action && typeof action === 'object' ? action : {};
+  const canonicalActionType = SemanticBrowserInterface?.normalizeActionType?.(rawAction) || 'unknown';
+  const semanticTarget = rawAction.target || rawAction.semanticId || null;
+  const normalizedAction = {
+    ...rawAction,
+    type: rawAction.type || rawAction.action || 'unknown',
+    target: semanticTarget,
+    value: rawAction.value,
+    description: rawAction.description || rawAction.value || rawAction.selector || rawAction.action || rawAction.type || 'browser action',
+    _sbiCanonicalActionType: canonicalActionType,
+    _sbiRawActionType: rawAction.type || rawAction.action || null,
+  };
+
+  if (canonicalActionType === 'click') {
+    normalizedAction.type = semanticTarget ? 'click_element' : normalizedAction.type;
+  } else if (canonicalActionType === 'fill') {
+    normalizedAction.type = semanticTarget ? 'type_text' : normalizedAction.type;
+  } else if (canonicalActionType === 'read') {
+    normalizedAction.type = semanticTarget ? 'read_element' : normalizedAction.type;
+  } else if (canonicalActionType === 'navigate') {
+    normalizedAction.type = 'navigate';
+    normalizedAction.target = rawAction.target || rawAction.value || rawAction.url || null;
+    normalizedAction.value = rawAction.value || rawAction.target || rawAction.url || null;
+  } else if (canonicalActionType === 'wait') {
+    normalizedAction.type = 'wait';
+  } else if (canonicalActionType === 'assert') {
+    normalizedAction.type = rawAction.type || 'assert_state';
+  } else if (canonicalActionType === 'switch_tab') {
+    normalizedAction.type = 'switch_tab';
+    normalizedAction.targetTabId = rawAction.targetTabId || rawAction.tabId || null;
+    normalizedAction.targetTabUrl = rawAction.targetTabUrl || rawAction.target || rawAction.value || null;
+  }
+
+  return normalizedAction;
+}
+
+function canRouteThroughSbiCore(actionEnvelope, context = {}) {
+  const actionType = actionEnvelope?.actionType || null;
+  if (!SBI_MIGRATED_ACTION_TYPES.has(actionType)) {
+    return false;
+  }
+
+  if (SBI_TARGETED_ACTION_TYPES.has(actionType)) {
+    return !!(actionEnvelope?.targetRef?.semanticId && context?.snapshot);
+  }
+
+  return true;
+}
+
+function normalizeAssertionText(value) {
+  return String(value || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+async function executeNavigateActionCore(tabId, rawUrl) {
+  const url = rawUrl || null;
+  if (!url) return { success: false, error: 'No URL provided for navigate' };
+  if (isPlaceholderUrl(url)) {
+    return { success: false, error: 'BLOCKED: This appears to be a placeholder URL, not a real website. Ask the user for the actual URL.' };
+  }
+  if (!isAllowedForExplore(url)) {
+    return { success: false, error: `BLOCKED: Domain not allowed for exploration: ${url}` };
+  }
+
+  let targetTabId = tabId;
+  let currentHost = '';
+  let targetHost = '';
+  try {
+    const currentTab = await chrome.tabs.get(tabId);
+    currentHost = new URL(currentTab.url || '').hostname.toLowerCase();
+    targetHost = new URL(url).hostname.toLowerCase();
+  } catch {}
+
+  const isCrossDomain = currentHost && targetHost && currentHost !== targetHost;
+
+  if (isCrossDomain) {
+    const allTabs = await chrome.tabs.query({ currentWindow: true });
+    const existingTab = allTabs.find((tab) => {
+      if (tab.id === tabId) return false;
+      try {
+        return new URL(tab.url).hostname.toLowerCase() === targetHost;
+      } catch {
+        return false;
+      }
+    });
+
+    if (existingTab) {
+      await chrome.tabs.update(existingTab.id, { active: true, url });
+      targetTabId = existingTab.id;
+      console.log(`[Explore] Tab Swipe: reused existing tab ${targetTabId} for ${targetHost} (source tab ${tabId} preserved)`);
+    } else {
+      const newTab = await chrome.tabs.create({ url, active: true });
+      targetTabId = newTab.id;
+      console.log(`[Explore] Tab Swipe: created new tab ${targetTabId} for ${targetHost} (source tab ${tabId} preserved)`);
+    }
+  } else {
+    await chrome.tabs.update(tabId, { url });
+  }
+
+  await waitForTabLoad(targetTabId, 15000, 500);
+
+  const loadedTab = await chrome.tabs.get(targetTabId);
+  const actualUrl = loadedTab.url || url;
+  const scriptsToInject = ['content_explore.js', HUD_SCRIPT];
+  for (const script of scriptsToInject) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: targetTabId },
+          files: [script],
+        });
+        console.log(`[Explore] Injected ${script} on`, actualUrl);
+        break;
+      } catch (injectErr) {
+        console.warn(`[Explore] ${script} inject attempt ${attempt + 1} failed:`, injectErr.message);
+        if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+    }
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  return {
+    success: true,
+    observation: `Navigated to ${actualUrl}`,
+    newUrl: actualUrl,
+    tabId: targetTabId,
+    newTabId: isCrossDomain ? targetTabId : undefined,
+  };
+}
+
+async function executeSbiSemanticDomAction(tabId, actionEnvelope, normalizedAction) {
+  const canonicalActionType = actionEnvelope?.actionType || normalizedAction?._sbiCanonicalActionType || null;
+  const targetSemanticId = actionEnvelope?.targetRef?.semanticId || normalizedAction?.target || null;
+  if (!targetSemanticId) {
+    return null;
+  }
+
+  if (actionEnvelope?.targetRef &&
+      SemanticBrowserInterface?.isSemanticRefStale?.(actionEnvelope.targetRef, actionEnvelope.browserState)) {
+    return {
+      success: false,
+      error: 'SBI blocked a stale semantic ref before execution.',
+      staleTarget: true,
+      errorType: ExecutionRecovery.FAILURE_TYPES.STALE_ELEMENT,
+      executionPath: 'sbi_core',
+    };
+  }
+
+  const actionType =
+    canonicalActionType === 'fill'
+      ? 'type_text'
+      : canonicalActionType === 'read'
+        ? 'read_element'
+        : 'click_element';
+  const result = await safeSendMessage(tabId, {
+    type: 'explore_action',
+    actionType,
+    target: targetSemanticId,
+    value: canonicalActionType === 'fill' ? (normalizedAction?.value || '') : normalizedAction?.value,
+    consentApproved: normalizedAction?.consentApproved || false,
+  }, 'content_explore.js');
+
+  return result
+    ? { ...result, executionPath: 'sbi_core', semanticRefNative: true }
+    : { success: false, error: `No response from ${actionType}`, executionPath: 'sbi_core' };
+}
+
+async function executeSbiAssertAction(tabId, actionEnvelope, context = {}) {
+  const assertion = actionEnvelope?.parameters?.assertion || actionEnvelope?.description || '';
+  const expected = normalizeAssertionText(assertion);
+  if (!expected) {
+    return {
+      success: false,
+      error: 'No assertion text was provided.',
+      executionPath: 'sbi_core',
+    };
+  }
+
+  const snapshot = context?.snapshot || await takePageSnapshot(tabId);
+  const haystack = normalizeAssertionText([
+    snapshot?.title,
+    snapshot?.mainContent,
+    actionEnvelope?.targetRef?.label,
+    actionEnvelope?.targetRef?.text,
+  ].filter(Boolean).join(' '));
+  const matched = haystack.includes(expected);
+
+  if (!matched) {
+    return {
+      success: false,
+      error: `Assertion failed: could not confirm "${assertion}" on the current page.`,
+      executionPath: 'sbi_core',
+      assertion,
+    };
+  }
+
+  return {
+    success: true,
+    observation: `Assertion passed: "${assertion}"`,
+    executionPath: 'sbi_core',
+    assertion,
+  };
+}
+
+function toPositiveTabId(value) {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+function resolveTrackedTabId(currentTabId, actionResult = {}) {
+  if (ExploreTabUtils?.resolveTrackedExploreTabId) {
+    return ExploreTabUtils.resolveTrackedExploreTabId(currentTabId, actionResult);
+  }
+  return toPositiveTabId(actionResult?.newTabId) ||
+    toPositiveTabId(actionResult?.tabId) ||
+    toPositiveTabId(currentTabId) ||
+    null;
+}
+
+async function captureTabInterfaceState(tabId) {
+  const trackedTabId = toPositiveTabId(tabId);
+  if (!trackedTabId) {
+    return {
+      trackedTabId: null,
+      snapshot: null,
+      snapshotEpoch: null,
+      browserState: null,
+    };
+  }
+
+  try {
+    const snapshot = await takePageSnapshot(trackedTabId);
+    return {
+      trackedTabId,
+      snapshot,
+      snapshotEpoch: snapshot?.snapshotEpoch || null,
+      browserState: snapshot?.browserState || null,
+    };
+  } catch (err) {
+    console.warn('[SBI] Snapshot capture after tab transition failed:', err.message);
+    return {
+      trackedTabId,
+      snapshot: null,
+      snapshotEpoch: null,
+      browserState: null,
+    };
+  }
+}
+
+async function executeSbiTransitionAction(tabId, action, token, context = {}) {
+  const sourceTabId = toPositiveTabId(tabId);
+  const snapshot = context?.snapshot || (sourceTabId
+    ? await takePageSnapshot(sourceTabId).catch(() => null)
+    : null);
+  const actionEnvelope = buildBrowserActionEnvelope(action, {
+    ...context,
+    tabId: sourceTabId,
+    snapshot,
+  });
+  const result = await executeSbiFirstActionCore(sourceTabId, action, token, {
+    ...context,
+    tabId: sourceTabId,
+    snapshot,
+    actionEnvelope,
+  });
+  return {
+    result,
+    snapshot,
+    actionEnvelope,
+  };
+}
+
+async function executeSbiSwitchTabAction(tabId, actionEnvelope, normalizedAction, context = {}) {
+  const targetTabId = toPositiveTabId(
+    actionEnvelope?.parameters?.targetTabId ??
+    normalizedAction?.targetTabId ??
+    normalizedAction?.targetTab ??
+    null
+  );
+  const targetTabUrl = String(
+    actionEnvelope?.parameters?.targetTabUrl ||
+    normalizedAction?.targetTabUrl ||
+    normalizedAction?.target ||
+    normalizedAction?.value ||
+    ''
+  ).trim();
+  const sourceTabId = toPositiveTabId(tabId) || toPositiveTabId(actionEnvelope?.browserState?.currentTabId);
+
+  if (!targetTabId && !targetTabUrl) {
+    return {
+      success: false,
+      error: 'No target tab URL or tab ID provided for switch_tab.',
+      executionPath: 'sbi_core',
+      errorType: 'INVALID_SWITCH_TAB_TARGET',
+    };
+  }
+
+  let matchingTab = null;
+
+  if (targetTabId) {
+    matchingTab = await chrome.tabs.get(targetTabId).catch(() => null);
+  }
+
+  if (!matchingTab && targetTabUrl) {
+    const allTabs = await chrome.tabs.query({}).catch(() => []);
+    let targetHostname = null;
+    try {
+      targetHostname = new URL(targetTabUrl).hostname;
+    } catch {}
+
+    matchingTab =
+      allTabs.find((candidate) => candidate?.url && candidate.url.includes(targetTabUrl)) ||
+      allTabs.find((candidate) => {
+        if (!candidate?.url || !targetHostname) return false;
+        try {
+          return new URL(candidate.url).hostname === targetHostname;
+        } catch {
+          return false;
+        }
+      }) ||
+      null;
+  }
+
+  if (matchingTab?.id) {
+    await chrome.tabs.update(matchingTab.id, { active: true }).catch(() => {});
+    if (matchingTab.windowId) {
+      await chrome.windows.update(matchingTab.windowId, { focused: true }).catch(() => {});
+    }
+    await waitForTabReady(matchingTab.id, 5000).catch(() => {});
+    const postState = await captureTabInterfaceState(matchingTab.id);
+    return {
+      success: true,
+      tabId: matchingTab.id,
+      switched: true,
+      tabTitle: matchingTab.title || null,
+      message: 'Switched to existing tab.',
+      observation: `Switched to ${matchingTab.title || matchingTab.url || 'the target tab'}`,
+      executionPath: 'sbi_core',
+      snapshotEpochAfter: postState.snapshotEpoch,
+      browserStateAfter: postState.browserState,
+    };
+  }
+
+  if (!targetTabUrl) {
+    return {
+      success: false,
+      error: 'The requested target tab was not found and no fallback URL was provided.',
+      executionPath: 'sbi_core',
+      errorType: 'TARGET_TAB_NOT_FOUND',
+    };
+  }
+
+  const fallbackTabId = sourceTabId || toPositiveTabId(context?.fallbackTabId);
+  if (fallbackTabId) {
+    await chrome.tabs.update(fallbackTabId, { url: targetTabUrl, active: true });
+    await waitForTabLoad(fallbackTabId, 15000, 500);
+    const fallbackTab = await chrome.tabs.get(fallbackTabId).catch(() => null);
+    if (fallbackTab?.windowId) {
+      await chrome.windows.update(fallbackTab.windowId, { focused: true }).catch(() => {});
+    }
+    const postState = await captureTabInterfaceState(fallbackTabId);
+    return {
+      success: true,
+      tabId: fallbackTabId,
+      switched: true,
+      message: 'Navigated in current tab.',
+      observation: `Navigated the current tab to ${targetTabUrl}`,
+      executionPath: 'sbi_core',
+      fallbackUsed: 'navigate_current_tab',
+      snapshotEpochAfter: postState.snapshotEpoch,
+      browserStateAfter: postState.browserState,
+    };
+  }
+
+  const newTab = await chrome.tabs.create({ url: targetTabUrl, active: true });
+  await waitForTabLoad(newTab.id, 15000, 500);
+  if (newTab.windowId) {
+    await chrome.windows.update(newTab.windowId, { focused: true }).catch(() => {});
+  }
+  const postState = await captureTabInterfaceState(newTab.id);
+  return {
+    success: true,
+    tabId: newTab.id,
+    newTabId: newTab.id,
+    opened: true,
+    message: 'Opened in new tab.',
+    observation: `Opened ${targetTabUrl} in a new tab`,
+    executionPath: 'sbi_core',
+    fallbackUsed: 'create_tab',
+    snapshotEpochAfter: postState.snapshotEpoch,
+    browserStateAfter: postState.browserState,
+  };
+}
+
+async function executeSbiFirstActionCore(tabId, action, token, context = {}) {
+  const normalizedAction = normalizeActionForSbiExecution(action);
+  const snapshot = context?.snapshot || null;
+  const actionEnvelope = context?.actionEnvelope || buildBrowserActionEnvelope(normalizedAction, {
+    ...context,
+    tabId,
+    snapshot,
+  });
+
+  if (!canRouteThroughSbiCore(actionEnvelope, { ...context, snapshot })) {
+    return null;
+  }
+
+  const envelopeValidation = SemanticBrowserInterface?.validateActionEnvelope?.(actionEnvelope) || { valid: true, errors: [] };
+  if (!envelopeValidation.valid) {
+    return {
+      success: false,
+      error: `Invalid SBI action envelope: ${envelopeValidation.errors.join(' ')}`.trim(),
+      executionPath: 'sbi_core',
+      actionEnvelope,
+      errorType: 'INVALID_ACTION_ENVELOPE',
+    };
+  }
+
+  switch (actionEnvelope.actionType) {
+    case 'click':
+    case 'fill':
+    case 'read':
+      return executeSbiSemanticDomAction(tabId, actionEnvelope, normalizedAction);
+
+    case 'navigate': {
+      const navigateResult = await executeNavigateActionCore(tabId, actionEnvelope?.parameters?.url || normalizedAction?.value || normalizedAction?.target);
+      return {
+        ...navigateResult,
+        executionPath: 'sbi_core',
+      };
+    }
+
+    case 'wait': {
+      const waitMs = Math.min(Number.parseInt(actionEnvelope?.parameters?.waitMs ?? normalizedAction?.value, 10) || 1000, 3000);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      return {
+        success: true,
+        observation: `Waited ${waitMs}ms.`,
+        waitMs,
+        executionPath: 'sbi_core',
+      };
+    }
+
+    case 'assert':
+      return executeSbiAssertAction(tabId, actionEnvelope, { ...context, snapshot });
+
+    case 'switch_tab':
+      return executeSbiSwitchTabAction(tabId, actionEnvelope, normalizedAction, context);
+
+    default:
+      return null;
+  }
+}
+
+async function executeSbiAwareAction(tabId, action, token, context = {}) {
+  const sbiResult = await executeSbiFirstActionCore(tabId, action, token, context);
+  if (sbiResult) {
+    return sbiResult;
+  }
+
+  return executeExploreActionCore(tabId, normalizeActionForSbiExecution(action), token, 0, context);
+}
+
 async function takePageSnapshot(tabId) {
   // Wait for tab to be accessible (user may be switching tabs)
   const tabStatus = await waitForTabReady(tabId, 8000);
   if (tabStatus.reason === 'TAB_CLOSED') {
-    return {
+    return enrichSnapshotWithBrowserInterface({
       url: 'unknown', title: 'unknown',
       mainContent: '(Tab was closed)',
       semanticElements: [],
       _tabClosed: true,  // Signal to callers that tab is gone
-    };
+    }, { tabId });
   }
 
   // If tab is still loading (e.g., click triggered navigation), wait for full load
@@ -3349,29 +3918,29 @@ async function takePageSnapshot(tabId) {
     }, 'content_explore.js');
 
     if (result?.success && result.snapshot) {
-      return result.snapshot;
+      return enrichSnapshotWithBrowserInterface(result.snapshot, { tabId });
     }
 
     // Fallback: just get basic page info
     const tab = await chrome.tabs.get(tabId);
-    return {
+    return enrichSnapshotWithBrowserInterface({
       url: tab.url || 'unknown',
       title: tab.title || 'unknown',
       mainContent: result?.error ? `(Snapshot failed: ${result.error})` : '(Could not extract page content)',
       semanticElements: [],
-    };
+    }, { tabId });
   } catch (err) {
     console.warn('[Explore] Snapshot failed:', err.message);
     try {
       const tab = await chrome.tabs.get(tabId);
-      return {
+      return enrichSnapshotWithBrowserInterface({
         url: tab.url || 'unknown',
         title: tab.title || 'unknown',
         mainContent: '(Snapshot failed: ' + err.message + ')',
         semanticElements: [],
-      };
+      }, { tabId });
     } catch {
-      return { url: 'unknown', title: 'unknown', mainContent: '', semanticElements: [] };
+      return enrichSnapshotWithBrowserInterface({ url: 'unknown', title: 'unknown', mainContent: '', semanticElements: [] }, { tabId });
     }
   }
 }
@@ -3617,20 +4186,43 @@ async function getLiveGroundingState(tabId) {
 }
 
 async function validatePreActionGrounding(tabId, action, snapshot) {
-  if (!action?.target || !SID_TARGETED_ACTIONS.has(action.type) || !snapshot?.groundingState) {
+  if (!action?.target || !SID_TARGETED_ACTIONS.has(action.type)) {
     return { stale: false, rebound: null, freshSnapshot: null };
   }
 
+  const actionRef = SemanticBrowserInterface?.getSemanticRefBySid?.(snapshot, action.target) || null;
+  const snapshotState = snapshot?.groundingState || null;
   const liveState = await getLiveGroundingState(tabId);
-  if (!liveState) return { stale: false, rebound: null, freshSnapshot: null };
+  if (!liveState && !actionRef) return { stale: false, rebound: null, freshSnapshot: null };
 
-  const snapshotState = snapshot.groundingState;
-  const isStale = liveState.url !== snapshotState.url ||
+  const liveEpoch = SemanticBrowserInterface?.deriveSnapshotEpoch?.({
+    url: liveState?.url || snapshot?.url || '',
+    groundingState: liveState || snapshotState || null,
+    hasOpenModal: snapshot?.hasOpenModal || false,
+    semanticElements: snapshot?.semanticElements || [],
+  }) || null;
+  const staleByGrounding = !!(liveState && snapshotState && (
+    liveState.url !== snapshotState.url ||
     liveState.fingerprint !== snapshotState.fingerprint ||
-    liveState.mutationEpoch !== snapshotState.mutationEpoch;
+    liveState.mutationEpoch !== snapshotState.mutationEpoch
+  ));
+  const staleByEpoch = !!(actionRef && liveEpoch && SemanticBrowserInterface?.isSemanticRefStale?.(
+    actionRef,
+    { currentSnapshotEpoch: liveEpoch }
+  ));
+  const isStale = staleByGrounding || staleByEpoch;
 
   if (!isStale) {
-    return { stale: false, rebound: null, freshSnapshot: null, liveState };
+    return {
+      stale: false,
+      rebound: null,
+      freshSnapshot: null,
+      liveState,
+      actionRef,
+      liveEpoch,
+      staleByGrounding,
+      staleByEpoch,
+    };
   }
 
   const freshSnapshot = await takePageSnapshot(tabId);
@@ -3640,6 +4232,12 @@ async function validatePreActionGrounding(tabId, action, snapshot) {
     rebound,
     freshSnapshot,
     liveState,
+    actionRef,
+    liveEpoch,
+    actionEpoch: actionRef?.originatingSnapshotEpoch || null,
+    staleByGrounding,
+    staleByEpoch,
+    staleReason: staleByEpoch ? 'SNAPSHOT_EPOCH_MISMATCH' : 'GROUNDING_STATE_CHANGED',
   };
 }
 
@@ -3664,6 +4262,1995 @@ async function scrapePageState(tabId) {
   return null;
 }
 
+function stripSnapshotDecorators(text = '') {
+  return String(text || '')
+    .replace(/\[CURRENT VALUE:[^\]]*\]/ig, ' ')
+    .replace(/\[STATE:[^\]]*\]/ig, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildFormSnapshotFromSemanticSnapshot(snapshot = {}) {
+  function humanizeName(value = '') {
+    return String(value || '')
+      .replace(/([a-z])([A-Z])/g, '$1 $2')
+      .replace(/[_-]+/g, ' ')
+      .trim();
+  }
+
+  const elements = Array.isArray(snapshot.semanticElements) ? snapshot.semanticElements : [];
+  const fields = elements
+    .filter((element) => element?.isEditable || element?.type === 'input' || ['input', 'textarea', 'select'].includes(String(element?.tag || '').toLowerCase()))
+    .map((element, index) => ({
+      targetSid: element.sid,
+      order: index,
+      controlType: String(element?.attrs?.type || '').toLowerCase() === 'checkbox'
+        ? 'checkbox'
+        : String(element?.attrs?.type || '').toLowerCase() === 'radio'
+          ? 'radio'
+          : ['date', 'datetime-local', 'month', 'time', 'week'].includes(String(element?.attrs?.type || '').toLowerCase())
+            ? 'date'
+            : String(element?.attrs?.type || '').toLowerCase() === 'tel' && (element?.attrs?.inputmode === 'tel' || element?.attrs?.pattern || element?.attrs?.dataMask)
+              ? 'masked'
+              : String(element?.tag || '').toLowerCase() === 'select'
+                ? 'select'
+                : String(element?.tag || '').toLowerCase() === 'textarea'
+                  ? 'textarea'
+                  : element?.aria?.role === 'textbox' && String(element?.tag || '').toLowerCase() !== 'input'
+                    ? 'richtext'
+                    : 'text',
+      tagName: String(element?.tag || '').toLowerCase(),
+      type: element?.attrs?.type || '',
+      inputType: element?.attrs?.type || '',
+      inputMode: element?.attrs?.inputmode || '',
+      role: element?.aria?.role || element?.attrs?.role || '',
+      label: stripSnapshotDecorators(
+        element?.attrs?.ariaLabel ||
+        element?.attrs?.placeholder ||
+        humanizeName(element?.attrs?.name) ||
+        element?.aria?.label ||
+        element?.section ||
+        element?.context ||
+        element?.text ||
+        ''
+      ),
+      placeholder: element?.attrs?.placeholder || '',
+      name: element?.attrs?.name || '',
+      ariaLabel: element?.attrs?.ariaLabel || element?.aria?.label || '',
+      autocomplete: element?.attrs?.autocomplete || '',
+      sectionLabel: element?.section || '',
+      groupLabel: element?.context || '',
+      helpText: element?.attrs?.ariaDescription || '',
+      nearbyText: stripSnapshotDecorators(element?.context || element?.section || element?.text || ''),
+      localContext: {
+        heading: snapshot.title || '',
+        instructions: stripSnapshotDecorators(snapshot.mainContent || '').slice(0, 600),
+        nearbyText: stripSnapshotDecorators(element?.context || element?.section || element?.text || ''),
+      },
+      currentValue: element?.currentValue || '',
+      required: /\brequired\b/i.test(`${element?.text || ''} ${element?.attrs?.ariaLabel || ''}`),
+      disabled: !!element?.isDisabled,
+      readonly: false,
+      visible: true,
+      invalid: false,
+      invalidMessage: '',
+      options: [],
+    }));
+
+  const buttonEntries = elements
+    .filter((element) => String(element?.type || '').toLowerCase() === 'button' || String(element?.aria?.role || '').toLowerCase() === 'button')
+    .map((element) => ({
+      targetSid: element.sid,
+      label: stripSnapshotDecorators(element?.text || element?.aria?.label || element?.attrs?.ariaLabel || ''),
+      disabled: !!element?.isDisabled,
+    }))
+    .filter((entry) => entry.label);
+
+  const nextButton = buttonEntries.find((entry) => /\b(next|continue|proceed|save and continue|review next)\b/i.test(entry.label)) || null;
+  const submitButton = buttonEntries.find((entry) => /\b(submit|send|finish|complete|confirm|purchase|buy|pay|register)\b/i.test(entry.label)) || null;
+  const mainContent = String(snapshot.mainContent || '');
+  const validationMessages = [...new Set(
+    mainContent
+      .split(/\n+/)
+      .map((line) => line.trim())
+      .filter((line) =>
+        line &&
+        line.length <= 240 &&
+        /\b(required|invalid|missing|error|fix|must|please select|please enter|cannot be blank)\b/i.test(line)
+      )
+  )].slice(0, 12);
+  const stepMatch = mainContent.match(/\bstep\s+(\d+)\s+of\s+(\d+)\b/i);
+  const emails = [...new Set((mainContent.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/ig) || []).slice(0, 3))];
+  const names = [];
+  const signedInMatch = mainContent.match(/signed in as\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})/i);
+  if (signedInMatch?.[1]) names.push(signedInMatch[1].trim());
+  for (const line of mainContent.split('\n')) {
+    const trimmed = line.trim();
+    if (/^[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}$/.test(trimmed)) {
+      names.push(trimmed);
+    }
+  }
+
+  return {
+    pageUrl: snapshot.url || '',
+    pageTitle: snapshot.title || '',
+    currentFormId: 'snapshot-form',
+    currentStepLabel: stepMatch ? `Step ${stepMatch[1]} of ${stepMatch[2]}` : '',
+    totalSteps: stepMatch ? Number(stepMatch[2]) : null,
+    multiStep: !!stepMatch,
+    environmentHints: {
+      visibleEmails: emails,
+      visibleNames: [...new Set(names)].slice(0, 3),
+      visibleCompanies: [],
+    },
+    forms: [{
+      formId: 'snapshot-form',
+      label: snapshot.title || 'Current form',
+      fieldCount: fields.length,
+      visibleFieldCount: fields.length,
+      nextButton,
+      submitButton,
+      validationMessages,
+      fields,
+    }],
+    validationMessages,
+    hasFillableForm: fields.length > 0,
+  };
+}
+
+async function collectFormFillContext(tabId) {
+  const snapshot = await takePageSnapshot(tabId);
+  let formSnapshot = null;
+  let collectionSource = 'none';
+
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    files: ['form_fill_capability.js'],
+  }).catch(() => null);
+
+  const injectedResult = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: () => globalThis.EnhancivityFormFillCapability?.collectFormContextSnapshot?.() || null,
+  }).catch(() => null);
+
+  formSnapshot = injectedResult?.[0]?.result || null;
+  if (formSnapshot?.hasFillableForm) {
+    collectionSource = 'dom_capability';
+  }
+
+  if (formSnapshot && !formSnapshot.hasFillableForm) {
+    return {
+      snapshot,
+      formSnapshot: {
+        ...formSnapshot,
+        collectionSource: 'dom_capability',
+      },
+    };
+  }
+
+  if (!formSnapshot || !Array.isArray(formSnapshot?.forms) ||
+      !formSnapshot.forms.some((form) => Array.isArray(form?.fields) && form.fields.length > 0)) {
+    formSnapshot = buildFormSnapshotFromSemanticSnapshot(snapshot);
+    collectionSource = 'semantic_snapshot';
+  }
+
+  if (formSnapshot && !formSnapshot.collectionSource) {
+    formSnapshot.collectionSource = collectionSource;
+  }
+
+  return {
+    snapshot,
+    formSnapshot,
+  };
+}
+
+function getCurrentFormFillSession(tabId) {
+  const existing = formFillSessions.get(tabId);
+  if (existing) return existing;
+  const created = {
+    sessionId: `ffs-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    completedFields: [],
+    unresolvedFields: [],
+    skippedFields: [],
+    dependenciesTriggered: [],
+    steps: [],
+    currentStepLabel: '',
+    currentPageIdentity: '',
+    fieldsDiscovered: [],
+    fieldMeanings: {},
+    proposedValues: {},
+    valueSources: {},
+    enteredFields: [],
+    verifiedFields: [],
+    failedFields: [],
+    unresolvedRequired: [],
+    remainingFields: [],
+    stepCompletion: {
+      readyToAdvance: false,
+      readyForSubmit: false,
+      completeEnough: false,
+    },
+    lastAdvanceStepLabel: '',
+    lastAdvanceActionKey: '',
+  };
+  formFillSessions.set(tabId, created);
+  return created;
+}
+
+function buildFormFieldKey(formId, targetSid) {
+  return `${formId || 'form'}:${targetSid || 'field'}`;
+}
+
+function sessionHasCompletedField(session = {}, formId = '', targetSid = '') {
+  if (!targetSid || !Array.isArray(session.completedFields)) return false;
+  const exact = buildFormFieldKey(formId, targetSid);
+  return session.completedFields.includes(exact) ||
+    session.completedFields.some((key) => String(key || '').endsWith(`:${targetSid}`));
+}
+
+function pruneCompletedFieldsForCurrentForm(session, formSnapshot = {}, currentFormId = '') {
+  if (!session || !Array.isArray(session.completedFields) || !currentFormId) return;
+
+  const forms = Array.isArray(formSnapshot?.forms) ? formSnapshot.forms : [];
+  const currentForm = forms.find((form) => form?.formId === currentFormId);
+  const visibleFields = Array.isArray(currentForm?.fields)
+    ? currentForm.fields.filter((field) => field?.visible !== false)
+    : [];
+
+  if (!visibleFields.length) {
+    session.completedFields = session.completedFields.filter((key) => !key.startsWith(`${currentFormId}:`));
+    return;
+  }
+
+  const liveFieldMap = new Map(
+    visibleFields.map((field) => [buildFormFieldKey(currentFormId, field?.targetSid), field])
+  );
+
+  session.completedFields = session.completedFields.filter((key) => {
+    if (!String(key || '').startsWith(`${currentFormId}:`)) return true;
+    const liveField = liveFieldMap.get(key);
+    if (!liveField) return true;
+    return !!String(liveField.currentValue || '').trim();
+  });
+}
+
+async function isTargetActuallyBlockedByModal(tabId, targetSid) {
+  if (!tabId || !targetSid) return false;
+
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (sid) => {
+        const node = document.querySelector(`[data-enh-sid="${CSS.escape(String(sid || ''))}"]`);
+        if (!node) return { blocked: false, reason: 'missing-target' };
+
+        const rect = node.getBoundingClientRect();
+        const viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0;
+        const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+        const samplePoints = [
+          [rect.left + rect.width / 2, rect.top + rect.height / 2],
+          [rect.left + rect.width / 2, rect.top + rect.height * 0.35],
+          [rect.left + rect.width / 2, rect.top + rect.height * 0.65],
+        ].filter(([x, y]) =>
+          Number.isFinite(x) && Number.isFinite(y) &&
+          x >= 0 && y >= 0 && x <= viewportWidth && y <= viewportHeight
+        );
+
+        if (!samplePoints.length) {
+          return { blocked: false, reason: 'offscreen-target' };
+        }
+
+        const blockerSelector = [
+          '[aria-modal="true"]',
+          '[role="dialog"]',
+          '[role="alertdialog"]',
+          '[class*="modal"]',
+          '[class*="Modal"]',
+          '[class*="dialog"]',
+          '[class*="Dialog"]',
+          '[class*="overlay"]',
+          '[class*="Overlay"]',
+          '[class*="drawer"]',
+          '[class*="Drawer"]',
+          '[class*="popover"]',
+          '[class*="Popover"]',
+          '[class*="popup"]',
+          '[class*="Popup"]',
+        ].join(', ');
+
+        let blocker = null;
+
+        for (const [x, y] of samplePoints) {
+          const topNode = document.elementFromPoint(x, y);
+          if (!topNode) continue;
+          if (topNode === node || node.contains(topNode) || topNode.contains(node)) {
+            return { blocked: false, reason: 'target-reachable' };
+          }
+
+          const topBlocker = topNode.closest(blockerSelector);
+          if (topBlocker && topBlocker !== node && !topBlocker.contains(node)) {
+            blocker = topBlocker;
+          } else {
+            return { blocked: false, reason: 'non-modal-overlap' };
+          }
+        }
+
+        return blocker
+          ? {
+              blocked: true,
+              reason: 'blocking-layer',
+              blockerRole: blocker.getAttribute('role') || '',
+              blockerLabel: blocker.getAttribute('aria-label') || '',
+            }
+          : { blocked: false, reason: 'no-blocker' };
+      },
+      args: [targetSid],
+    });
+
+    return !!results?.[0]?.result?.blocked;
+  } catch {
+    return false;
+  }
+}
+
+function mergeFormCapabilityFieldRecords(existing = [], incoming = []) {
+  const merged = new Map();
+  for (const entry of [...existing, ...incoming]) {
+    if (!entry) continue;
+    const key = `${entry.targetSid || entry.label || 'field'}::${entry.reason || ''}`;
+    if (!merged.has(key)) {
+      merged.set(key, entry);
+    }
+  }
+  return Array.from(merged.values());
+}
+
+async function notifyFormFillProgress(options = {}, payload = {}) {
+  if (typeof options.onProgress !== 'function') return;
+  try {
+    await options.onProgress(payload);
+  } catch {}
+}
+
+function buildFormCapabilityStatusReport(result = {}) {
+  const completion = result.completion || {};
+  const executionLog = Array.isArray(result.executionLog) ? result.executionLog : [];
+  const verifiedActionCount = executionLog.filter((entry) =>
+    entry?.success && entry?.mode !== 'advance'
+  ).length;
+  const requiredEmpty = Array.isArray(completion.requiredEmpty) ? completion.requiredEmpty : [];
+  const validationIssues = Array.isArray(completion.validationIssues) ? completion.validationIssues : [];
+  const unresolvedRequired = Array.isArray(completion.unresolvedRequired) ? completion.unresolvedRequired : [];
+  const semanticMismatches = Array.isArray(completion.semanticMismatches) ? completion.semanticMismatches : [];
+  const genericReviewOnlyFields = Array.isArray(completion.genericReviewOnlyFields) ? completion.genericReviewOnlyFields : [];
+  const audit = completion.audit || {};
+  const skippedFields = Array.isArray(result.session?.skippedFields)
+    ? result.session.skippedFields
+    : Array.isArray(result.analysis?.skippedFields)
+      ? result.analysis.skippedFields
+      : [];
+  const requiredUploads = skippedFields.filter((field) =>
+    field?.reason === 'manual-upload-required' && field?.required
+  );
+  const optionalUploads = skippedFields.filter((field) =>
+    field?.reason === 'manual-upload-required' && !field?.required
+  );
+
+  const hasAlreadyCompleteRequiredSurface = verifiedActionCount === 0 &&
+    Array.isArray(audit.requiredInventory) &&
+    audit.requiredInventory.length > 0 &&
+    audit.completionEligible === true;
+
+  let status = 'finished';
+  if (validationIssues.length > 0) {
+    status = 'blocked_validation';
+  } else if (requiredUploads.length > 0) {
+    status = 'needs_upload';
+  } else if (semanticMismatches.length > 0) {
+    status = 'semantic_mismatch';
+  } else if (requiredEmpty.length > 0 || unresolvedRequired.length > 0) {
+    status = 'needs_user_data';
+  } else if (genericReviewOnlyFields.length > 0) {
+    status = 'ready_for_review';
+  } else if (verifiedActionCount === 0 && !hasAlreadyCompleteRequiredSurface) {
+    status = 'no_verified_actions';
+  } else if (completion.readyToAdvance) {
+    status = 'ready_to_advance';
+  }
+
+  const outstandingLabels = [
+    ...requiredEmpty.map((field) => field?.label || field?.targetSid || 'required field'),
+    ...unresolvedRequired.map((field) => field?.label || field?.targetSid || 'unresolved field'),
+  ].filter(Boolean);
+
+  const uploadLabels = requiredUploads
+    .map((field) => field?.label || field?.targetSid || 'upload')
+    .filter(Boolean);
+
+  let headline = 'Fill finished';
+  let summary = 'Visible fields are filled.';
+
+  if (status === 'ready_for_review') {
+    headline = 'Fill is ready for review';
+    const labels = genericReviewOnlyFields
+      .map((field) => field?.label || field?.targetSid || 'field')
+      .filter(Boolean)
+      .slice(0, 5);
+    summary = labels.length
+      ? `Some required fields used generic values and need review: ${labels.join(', ')}.`
+      : 'Required visible fields are filled with values that need review before you submit.';
+  } else if (status === 'ready_to_advance') {
+    headline = 'Fill is ready for the next step';
+    summary = 'Required visible fields are filled and the page is ready for Next or Continue.';
+  } else if (status === 'needs_upload') {
+    headline = 'Fill needs your upload';
+    summary = `Text fields are filled, but ${uploadLabels.join(', ')} still ${uploadLabels.length === 1 ? 'requires' : 'require'} a manual upload.`;
+  } else if (status === 'needs_user_data') {
+    headline = 'Fill is incomplete';
+    summary = `Some required fields still need attention: ${outstandingLabels.join(', ')}.`;
+  } else if (status === 'semantic_mismatch') {
+    headline = 'Fill needs review';
+    const mismatch = semanticMismatches[0];
+    summary = mismatch?.semanticVerification?.reason
+      ? `${mismatch.label || 'A field'} did not match the intended value: ${mismatch.semanticVerification.reason}.`
+      : 'A field value does not match what Fill intended to enter.';
+  } else if (status === 'blocked_validation') {
+    headline = 'Fill needs a correction';
+    summary = validationIssues[0]?.invalidMessage
+      ? `The page still shows a validation issue: ${validationIssues[0].invalidMessage}`
+      : 'The page still shows a validation error.';
+  } else if (status === 'no_verified_actions') {
+    headline = 'Fill did not fill anything';
+    summary = 'No visible field was filled and verified. The page may already be filled, unsupported, or missing safe values.';
+  }
+
+  if (!summary || summary.endsWith(': .')) {
+    summary = 'Visible fields are filled.';
+  }
+
+  return {
+    status,
+    headline,
+    summary,
+    outstandingLabels,
+    uploadLabels,
+    requiredCount: requiredEmpty.length + unresolvedRequired.length,
+    validationCount: validationIssues.length,
+    verifiedActionCount,
+    requiredUploadCount: requiredUploads.length,
+    optionalUploadCount: optionalUploads.length,
+    semanticMismatchCount: semanticMismatches.length,
+    genericReviewOnlyCount: genericReviewOnlyFields.length,
+    supportsResume: requiredUploads.length > 0 || optionalUploads.length > 0,
+  };
+}
+
+async function analyzeFormFillCapability(tabId, userGoal, token, sessionState) {
+  const { snapshot, formSnapshot } = await collectFormFillContext(tabId);
+  if (!formSnapshot?.hasFillableForm) {
+    return {
+      snapshot,
+      formSnapshot,
+      analysis: {
+        activation: { supported: false, reason: 'no-fillable-form' },
+        executionGroups: [],
+        unresolvedFields: [],
+      },
+    };
+  }
+
+  const response = await fetch(`${API_BASE}/api/agent/form-capability/analyze`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      userGoal: userGoal || '',
+      formSnapshot,
+      sessionState: {
+        completedFields: sessionState.completedFields || [],
+        unresolvedFields: sessionState.unresolvedFields || [],
+      },
+      entryPayload: sessionState.entryPayload || {},
+    }),
+  });
+
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({}));
+    throw new Error(payload?.error || 'Form capability analysis failed.');
+  }
+
+  const analysis = await response.json();
+  return { snapshot, formSnapshot, analysis };
+}
+
+function getCurrentFormRecord(formSnapshot = {}) {
+  const forms = Array.isArray(formSnapshot.forms) ? formSnapshot.forms : [];
+  return forms.find((form) => form.formId === formSnapshot.currentFormId) || forms[0] || null;
+}
+
+function assessFormCompletionState(formSnapshot = {}, analysis = {}, executionLog = [], session = {}) {
+  const currentForm = getCurrentFormRecord(formSnapshot);
+  const audit = buildFillSurfaceAudit(formSnapshot, analysis, executionLog, session);
+  const requiredEmpty = audit.emptyRequiredFields;
+  const validationIssues = audit.validationIssues;
+  const unresolvedRequired = audit.unresolvedRequiredFields;
+  const nextButton = currentForm?.nextButton || analysis?.form?.nextAction || null;
+  const submitButton = currentForm?.submitButton || analysis?.form?.submitButton || null;
+  const readyToAdvance = audit.completionEligible &&
+    !!nextButton && nextButton.disabled !== true;
+  const readyForSubmit = audit.completionEligible &&
+    !!submitButton && submitButton.disabled !== true;
+
+  return {
+    currentForm,
+    audit,
+    requiredEmpty,
+    validationIssues,
+    unresolvedRequired,
+    semanticMismatches: audit.semanticMismatches,
+    genericReviewOnlyFields: audit.genericReviewOnlyFields,
+    placeholderValueFields: audit.placeholderValueFields,
+    readyToAdvance,
+    readyForSubmit,
+    nextButton,
+    submitButton,
+  };
+}
+
+function updateFormFillSessionState(session, formSnapshot = {}, analysis = {}, completion = null) {
+  if (!session) return;
+
+  const currentForm = completion?.currentForm || getCurrentFormRecord(formSnapshot);
+  const formId = analysis?.form?.formId || currentForm?.formId || formSnapshot?.currentFormId || '';
+  const stepLabel = analysis?.form?.currentStepLabel || formSnapshot?.currentStepLabel || '';
+  const fields = Array.isArray(analysis?.fields)
+    ? analysis.fields
+    : Array.isArray(currentForm?.fields)
+      ? currentForm.fields
+      : [];
+
+  session.currentPageIdentity = [
+    formSnapshot?.pageUrl || '',
+    formId,
+    stepLabel,
+  ].filter(Boolean).join('::');
+  session.currentStepLabel = stepLabel;
+  session.fieldsDiscovered = fields.map((field) => ({
+    targetSid: field.targetSid,
+    label: field.label || '',
+    controlType: field.controlType || '',
+    required: !!field.required,
+    visible: field.visible !== false,
+  }));
+  session.fieldMeanings = {};
+  session.proposedValues = {};
+  session.valueSources = {};
+
+  fields.forEach((field) => {
+    if (!field?.targetSid) return;
+    session.fieldMeanings[field.targetSid] = {
+      semanticKey: field.semantic?.key || 'unknown',
+      confidence: field.semantic?.confidence || 0,
+      evidence: field.semantic?.evidence || [],
+    };
+    if (field.resolvedValue) {
+      session.proposedValues[field.targetSid] = field.resolvedValue;
+      session.valueSources[field.targetSid] = field.valueSource || field.resolutionSource || 'unresolved';
+    }
+  });
+
+  const requiredEmpty = Array.isArray(completion?.requiredEmpty) ? completion.requiredEmpty : [];
+  const unresolvedRequired = Array.isArray(completion?.unresolvedRequired)
+    ? completion.unresolvedRequired
+    : Array.isArray(analysis?.unresolvedFields)
+      ? analysis.unresolvedFields.filter((field) => field.required)
+      : [];
+
+  session.unresolvedRequired = unresolvedRequired;
+  session.remainingFields = [
+    ...requiredEmpty.map((field) => ({
+      targetSid: field.targetSid,
+      label: field.label || field.targetSid || 'required field',
+      reason: 'required-empty',
+    })),
+    ...unresolvedRequired.map((field) => ({
+      targetSid: field.targetSid,
+      label: field.label || field.targetSid || 'unresolved field',
+      reason: field.reason || 'unresolved',
+    })),
+  ];
+  session.stepCompletion = {
+    readyToAdvance: !!completion?.readyToAdvance,
+    readyForSubmit: !!completion?.readyForSubmit,
+    completeEnough: !!completion && requiredEmpty.length === 0 && unresolvedRequired.length === 0 && (completion.validationIssues || []).length === 0,
+  };
+}
+
+async function persistFormFillSession(tabId, session) {
+  if (!chrome?.storage?.session || !tabId || !session) return;
+  try {
+    const key = `formFillSession:${tabId}`;
+    await chrome.storage.session.set({ [key]: session });
+  } catch {}
+}
+
+function logFormFillTelemetry(event = {}) {
+  try {
+    console.log('[FORM_FILL_TELEMETRY]', JSON.stringify({
+      timestamp: new Date().toISOString(),
+      ...event,
+    }));
+  } catch {
+    console.log('[FORM_FILL_TELEMETRY]', event);
+  }
+}
+
+function summarizeFormFillTelemetry(formSnapshot = {}, analysis = {}, executionLog = [], completion = {}, statusReport = null, options = {}) {
+  const currentForm = completion?.currentForm || getCurrentFormRecord(formSnapshot);
+  const fields = Array.isArray(currentForm?.fields) ? currentForm.fields : [];
+  const analyzedFields = Array.isArray(analysis?.fields) ? analysis.fields : [];
+  const audit = completion?.audit || {};
+  const finalVisibleFields = Array.isArray(audit.visibleFields) ? audit.visibleFields : fields;
+  return {
+    entryPath: options.entryPath || 'execute_form_fill_capability',
+    surfaceType: inferFormFillSurfaceType(formSnapshot, currentForm),
+    auditVersion: audit.auditVersion || 1,
+    pageUrl: formSnapshot?.pageUrl || '',
+    currentFormId: currentForm?.formId || formSnapshot?.currentFormId || '',
+    currentStepLabel: formSnapshot?.currentStepLabel || analysis?.form?.currentStepLabel || '',
+    collectedFieldCount: fields.length,
+    finalVisibleFieldCount: finalVisibleFields.length,
+    collectedFields: fields.map((field) => ({
+      targetSid: field.targetSid,
+      label: field.label || field.ariaLabel || field.name || '',
+      controlType: field.controlType || '',
+      required: isFieldRequiredForFill(field, currentForm),
+      currentValuePresent: !!normalizeLocalFillText(field.currentValue),
+      invalid: !!field.invalid,
+    })),
+    requiredFields: fields
+      .filter((field) => isFieldRequiredForFill(field, currentForm))
+      .map((field) => field.label || field.ariaLabel || field.name || field.targetSid),
+    requiredInventory: Array.isArray(audit.requiredInventory) ? audit.requiredInventory : [],
+    emptyRequiredFields: Array.isArray(audit.emptyRequiredFields) ? audit.emptyRequiredFields : completion?.requiredEmpty || [],
+    unresolvedRequiredFields: Array.isArray(audit.unresolvedRequiredFields) ? audit.unresolvedRequiredFields : completion?.unresolvedRequired || [],
+    valuesResolved: analyzedFields.map((field) => ({
+      targetSid: field.targetSid,
+      label: field.label || '',
+      semanticKey: field.semantic?.key || 'unknown',
+      valueSource: field.valueSource || field.resolutionSource || 'unresolved',
+      fillable: !!field.fillable,
+      hasValue: !!normalizeLocalFillText(field.resolvedValue),
+      skipReason: field.skipReason || null,
+    })),
+    actionsRun: executionLog.map((entry) => ({
+      field: entry.field,
+      mode: entry.mode,
+      success: !!entry.success,
+    })),
+    filledFields: executionLog.filter((entry) => entry?.success).map((entry) => entry.field).filter(Boolean),
+    valueSources: analyzedFields.map((field) => ({
+      label: field.label || field.targetSid || '',
+      semanticKey: field.semantic?.key || 'unknown',
+      valueSource: field.valueSource || field.resolutionSource || 'unresolved',
+    })),
+    genericReviewOnlyFields: Array.isArray(audit.genericReviewOnlyFields) ? audit.genericReviewOnlyFields : [],
+    semanticMismatches: Array.isArray(audit.semanticMismatches) ? audit.semanticMismatches : [],
+    placeholderValueFields: Array.isArray(audit.placeholderValueFields) ? audit.placeholderValueFields : [],
+    verificationResult: {
+      verifiedActionCount: statusReport?.verifiedActionCount || 0,
+      requiredEmptyCount: completion?.requiredEmpty?.length || 0,
+      unresolvedRequiredCount: completion?.unresolvedRequired?.length || 0,
+      validationCount: completion?.validationIssues?.length || 0,
+    },
+    unresolvedAfterRun: [
+      ...(completion?.requiredEmpty || []),
+      ...(completion?.unresolvedRequired || []),
+    ].map((field) => field.label || field.targetSid || 'required field'),
+    validationSeen: (completion?.validationIssues || []).map((field) => field.invalidMessage || field.label || 'validation issue'),
+    fieldTrace: finalVisibleFields.map((field) => {
+      const analyzed = analyzedFields.find((candidate) => candidate.targetSid === field.targetSid) || {};
+      const blocker = (audit.emptyRequiredFields || []).find((candidate) => candidate.targetSid === field.targetSid)
+        ? 'empty-required'
+        : (audit.genericReviewOnlyFields || []).find((candidate) => candidate.targetSid === field.targetSid)
+          ? 'generic-review'
+          : (audit.semanticMismatches || []).find((candidate) => candidate.targetSid === field.targetSid)
+            ? 'semantic-mismatch'
+            : '';
+      return {
+        label: field.label || field.targetSid || '',
+        semanticKey: analyzed.semantic?.key || field.semantic?.key || 'unknown',
+        requiredSignals: field.requiredSignals || [],
+        valueSource: analyzed.valueSource || analyzed.resolutionSource || 'unresolved',
+        intendedValueSummary: analyzed.resolvedValue ? { present: true, length: String(analyzed.resolvedValue).length } : { present: false },
+        actualValueSummary: field.currentValuePresent != null
+          ? { present: !!field.currentValuePresent }
+          : { present: !!normalizeLocalFillText(field.currentValue) },
+        verificationStatus: blocker ? 'blocked' : 'ok',
+        completionBlocker: blocker || null,
+      };
+    }),
+    finalOutcome: statusReport?.status || 'unknown',
+    fallbackToOldExplore: !!options.fallbackToOldExplore,
+  };
+}
+
+function inferFormFillSurfaceType(formSnapshot = {}, form = {}) {
+  const text = normalizeLocalFillLower([
+    formSnapshot?.pageUrl,
+    formSnapshot?.pageTitle,
+    form?.label,
+    form?.heading,
+    form?.instructions,
+    ...(Array.isArray(form?.fields) ? form.fields.map((field) => `${field.label || ''} ${field.ariaLabel || ''} ${field.controlType || ''}`) : []),
+  ].filter(Boolean).join(' '));
+
+  if (/\b(mail\.google|gmail|reply|compose|message body|send)\b/i.test(text)) return 'compose_or_reply';
+  if (/\breddit|create post|submit|title\*/i.test(text)) return 'post_editor';
+  if (/\bworkday|sales contact|all fields are required\b/i.test(text)) return 'business_form';
+  if (/\bsnowflake|trial|create account\b/i.test(text)) return 'signup_form';
+  if (/\btextarea|richtext|message|body\b/i.test(text)) return 'open_text';
+  return 'form';
+}
+
+function normalizeLocalFillText(value) {
+  return String(value || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeLocalFillLower(value) {
+  return normalizeLocalFillText(value).toLowerCase();
+}
+
+function isFieldRequiredForFill(field = {}, form = {}) {
+  if (field.required) return true;
+  if (Array.isArray(field.requiredSignals) && field.requiredSignals.length > 0) return true;
+  if (!form?.allFieldsRequired) return false;
+  return ['text', 'textarea', 'select', 'richtext', 'radio', 'checkbox', 'date', 'masked']
+    .includes(normalizeLocalFillLower(field.controlType));
+}
+
+function getAllVisibleAuditFields(formSnapshot = {}) {
+  const seen = new Set();
+  return (Array.isArray(formSnapshot.forms) ? formSnapshot.forms : [])
+    .flatMap((form) => (Array.isArray(form.fields) ? form.fields.map((field) => ({ ...field, formId: form.formId, formAllFieldsRequired: !!form.allFieldsRequired })) : []))
+    .filter((field) => field.visible !== false)
+    .filter((field) => {
+      const key = field.targetSid || `${field.formId || 'form'}:${field.label || field.name || field.order}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+}
+
+function auditFieldActualValue(field = {}) {
+  if (field.valueKind === 'placeholder' || field.valueKind === 'floating-label') return '';
+  return normalizeLocalFillText(field.normalizedActualValue || field.currentValue || '');
+}
+
+function fieldIsEmptyForAudit(field = {}) {
+  const controlType = normalizeLocalFillLower(field.controlType);
+  if (field.disabled || field.readonly) return false;
+  if (controlType === 'file') return !auditFieldActualValue(field);
+  if (controlType === 'checkbox') return !/^(true|yes|1|checked)$/i.test(auditFieldActualValue(field));
+  if (controlType === 'radio') return !auditFieldActualValue(field);
+  return !auditFieldActualValue(field);
+}
+
+function fieldOptionLooksPlaceholderForAudit(field = {}) {
+  if (normalizeLocalFillLower(field.controlType) !== 'select') return false;
+  const actual = normalizeLocalFillLower(auditFieldActualValue(field));
+  if (!actual) return false;
+  const option = (Array.isArray(field.options) ? field.options : []).find((entry) =>
+    normalizeLocalFillLower(entry.value) === actual ||
+    normalizeLocalFillLower(entry.label) === normalizeLocalFillLower(field.displayText || actual)
+  );
+  const text = normalizeLocalFillLower([option?.label, option?.value, field.displayText].filter(Boolean).join(' '));
+  return /^(please\s*)?(select|choose|pick)\b/.test(text) || /\b(select one|please select|choose one|pick one)\b/.test(text);
+}
+
+function normalizeComparableFillValue(value = '') {
+  return normalizeLocalFillLower(value)
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function fieldValueSemanticallyMatches(field = {}, intendedValue = '') {
+  const intended = normalizeComparableFillValue(intendedValue);
+  const actual = normalizeComparableFillValue(auditFieldActualValue(field));
+  const display = normalizeComparableFillValue(field.displayText);
+  if (!intended || !actual) return true;
+  if (actual === intended || display === intended) return true;
+
+  const options = Array.isArray(field.options) ? field.options : [];
+  const intendedOption = options.find((option) =>
+    normalizeComparableFillValue(option.value) === intended ||
+    normalizeComparableFillValue(option.label) === intended
+  );
+  if (intendedOption) {
+    return normalizeComparableFillValue(intendedOption.value) === actual ||
+      normalizeComparableFillValue(intendedOption.label) === actual ||
+      normalizeComparableFillValue(intendedOption.label) === display;
+  }
+
+  return actual.includes(intended) || intended.includes(actual);
+}
+
+function buildSemanticVerification(field = {}, analysisField = {}) {
+  const expectedSemanticKey = analysisField?.semantic?.key || field.semantic?.key || '';
+  const intendedValue = analysisField?.resolvedValue || '';
+  const actualValue = auditFieldActualValue(field);
+  const source = analysisField?.valueSource || analysisField?.resolutionSource || '';
+  const status = (() => {
+    if (!expectedSemanticKey) return 'unknown';
+    if (expectedSemanticKey === 'email' && actualValue && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(actualValue)) return 'mismatch';
+    if (expectedSemanticKey === 'phone' && actualValue && actualValue.replace(/\D+/g, '').length < 7) return 'mismatch';
+    if (expectedSemanticKey === 'job_title' && /\bgeneral inquiry\b/i.test(actualValue)) return 'mismatch';
+    if (intendedValue && actualValue && !fieldValueSemanticallyMatches(field, intendedValue)) return 'mismatch';
+    if (!actualValue && intendedValue) return 'unknown';
+    return 'match';
+  })();
+  let reason = '';
+  if (status === 'mismatch') {
+    reason = expectedSemanticKey === 'email'
+      ? 'invalid-email'
+      : expectedSemanticKey === 'phone'
+        ? 'invalid-phone'
+        : 'actual-value-does-not-match-intended-semantic-value';
+  } else if (status === 'unknown') {
+    reason = 'actual-value-could-not-be-confidently-read';
+  }
+  return {
+    expectedSemanticKey,
+    intendedValue,
+    actualValue,
+    source,
+    status,
+    reason,
+  };
+}
+
+function buildFillSurfaceAudit(formSnapshot = {}, analysis = {}, executionLog = [], session = {}) {
+  const currentForm = getCurrentFormRecord(formSnapshot);
+  const visibleFields = getAllVisibleAuditFields(formSnapshot);
+  const analysisFields = Array.isArray(analysis?.fields) ? analysis.fields : [];
+  const analysisBySid = new Map(analysisFields.filter((field) => field?.targetSid).map((field) => [field.targetSid, field]));
+  const enteredBySid = new Map((Array.isArray(session?.enteredFields) ? session.enteredFields : [])
+    .filter((field) => field?.targetSid)
+    .map((field) => [field.targetSid, field]));
+  const requiredInventory = visibleFields
+    .filter((field) => isFieldRequiredForFill(field, { allFieldsRequired: field.formAllFieldsRequired }))
+    .filter((field) => !field.disabled && !field.readonly)
+    .map((field) => ({
+      targetSid: field.targetSid,
+      label: field.label || field.ariaLabel || field.name || field.targetSid || 'required field',
+      semanticKey: analysisBySid.get(field.targetSid)?.semantic?.key || field.semantic?.key || 'unknown',
+      requiredSignals: Array.isArray(field.requiredSignals) && field.requiredSignals.length
+        ? field.requiredSignals
+        : field.formAllFieldsRequired
+          ? ['all-fields-required-banner']
+          : ['required'],
+      controlType: field.controlType || '',
+      valueKind: field.valueKind || (auditFieldActualValue(field) ? 'actual' : 'empty'),
+      currentValuePresent: !!auditFieldActualValue(field),
+    }));
+
+  const requiredSidSet = new Set(requiredInventory.map((field) => field.targetSid).filter(Boolean));
+  const emptyRequiredFields = requiredInventory
+    .map((requiredField) => visibleFields.find((field) => field.targetSid === requiredField.targetSid) || requiredField)
+    .filter((field) => fieldIsEmptyForAudit(field) || fieldOptionLooksPlaceholderForAudit(field))
+    .map((field) => ({
+      targetSid: field.targetSid,
+      label: field.label || field.ariaLabel || field.name || field.targetSid || 'required field',
+      semanticKey: analysisBySid.get(field.targetSid)?.semantic?.key || field.semantic?.key || 'unknown',
+      requiredSignals: field.requiredSignals || [],
+      controlType: field.controlType || '',
+      valueKind: field.valueKind || 'empty',
+    }));
+
+  const unresolvedRequiredFields = (Array.isArray(analysis?.unresolvedFields) ? analysis.unresolvedFields : [])
+    .filter((field) => field.required)
+    .filter((field) => !field.targetSid || requiredSidSet.has(field.targetSid) || !auditFieldActualValue(visibleFields.find((candidate) => candidate.targetSid === field.targetSid) || {}));
+
+  const fieldValidationIssues = visibleFields
+    .filter((field) => field.invalid || (field.invalidMessage && normalizeLocalFillText(field.invalidMessage)))
+    .map((field) => ({
+      targetSid: field.targetSid,
+      label: field.label || field.ariaLabel || field.name || 'Field validation',
+      invalid: true,
+      invalidMessage: field.invalidMessage || 'Invalid field value',
+    }));
+  const pageValidationIssues = [
+    ...((Array.isArray(currentForm?.validationMessages) ? currentForm.validationMessages : [])),
+    ...((Array.isArray(formSnapshot?.validationMessages) ? formSnapshot.validationMessages : [])),
+  ]
+    .map((message) => normalizeLocalFillText(message))
+    .filter(Boolean)
+    .filter((message, index, arr) => arr.indexOf(message) === index)
+    .map((message) => ({
+      targetSid: 'page-validation',
+      label: 'Page validation',
+      invalid: true,
+      invalidMessage: message,
+    }));
+  const validationIssues = [...fieldValidationIssues, ...pageValidationIssues];
+
+  const genericReviewOnlyFields = [
+    ...(Array.isArray(analysis?.genericReviewOnlyFields) ? analysis.genericReviewOnlyFields : []),
+    ...visibleFields
+      .filter((field) => requiredSidSet.has(field.targetSid))
+      .filter((field) => {
+        const analysisField = analysisBySid.get(field.targetSid);
+        const enteredField = enteredBySid.get(field.targetSid);
+        return analysisField?.requiresReview ||
+          analysisField?.valueSource === 'generic-review' ||
+          enteredField?.valueSource === 'generic-review';
+      })
+      .map((field) => ({
+        targetSid: field.targetSid,
+        label: field.label || field.ariaLabel || field.name || field.targetSid || 'review field',
+        semanticKey: analysisBySid.get(field.targetSid)?.semantic?.key || field.semantic?.key || 'unknown',
+        reason: 'generic-required-identity-or-business-field',
+        required: true,
+      })),
+  ].filter((field, index, arr) =>
+    field?.targetSid && arr.findIndex((entry) => entry?.targetSid === field.targetSid) === index
+  );
+
+  const placeholderValueFields = visibleFields
+    .filter((field) => ['placeholder', 'floating-label'].includes(field.valueKind))
+    .map((field) => ({
+      targetSid: field.targetSid,
+      label: field.label || field.ariaLabel || field.name || field.targetSid || 'field',
+      valueKind: field.valueKind,
+    }));
+
+  const semanticMismatches = visibleFields
+    .map((field) => {
+      const analysisField = analysisBySid.get(field.targetSid);
+      const semanticVerification = buildSemanticVerification(field, analysisField);
+      if (semanticVerification.status !== 'mismatch') return null;
+      return {
+        targetSid: field.targetSid,
+        label: field.label || field.ariaLabel || field.name || field.targetSid || 'field',
+        semanticVerification,
+      };
+    })
+    .filter(Boolean);
+
+  return {
+    auditVersion: 1,
+    surfaceId: formSnapshot.currentFormId || currentForm?.formId || 'visible-surface',
+    visibleFields: visibleFields.map((field) => ({
+      targetSid: field.targetSid,
+      label: field.label || field.ariaLabel || field.name || field.targetSid || '',
+      controlType: field.controlType || '',
+      valueKind: field.valueKind || (auditFieldActualValue(field) ? 'actual' : 'empty'),
+      currentValuePresent: !!auditFieldActualValue(field),
+    })),
+    requiredInventory,
+    emptyRequiredFields,
+    unresolvedRequiredFields,
+    validationIssues,
+    semanticMismatches,
+    genericReviewOnlyFields,
+    placeholderValueFields,
+    completionEligible: emptyRequiredFields.length === 0 &&
+      unresolvedRequiredFields.length === 0 &&
+      validationIssues.length === 0 &&
+      semanticMismatches.length === 0 &&
+      genericReviewOnlyFields.length === 0,
+  };
+}
+
+function localFillFieldText(field = {}) {
+  return normalizeLocalFillLower([
+    field.label,
+    field.placeholder,
+    field.name,
+    field.ariaLabel,
+    field.autocomplete,
+    field.sectionLabel,
+    field.groupLabel,
+    field.helpText,
+    field.type,
+    field.inputType,
+  ].filter(Boolean).join(' '));
+}
+
+function localFillFieldLooksSensitive(field = {}) {
+  const text = localFillFieldText(field);
+  return /\b(password|passcode|otp|2fa|mfa|verification code|security code|cvv|cvc|credit card|card number|ssn|social security|bank account|routing|internal routing|internal code)\b/i.test(text);
+}
+
+function localFillFieldRequiresUpload(field = {}) {
+  const text = localFillFieldText(field);
+  return normalizeLocalFillLower(field.controlType) === 'file' ||
+    normalizeLocalFillLower(field.inputType) === 'file' ||
+    /\b(upload|attach|attachment|resume|cv|cover letter|portfolio|photo|image|video|file|document)\b/i.test(text);
+}
+
+function localFillFieldAllowsFallback(field = {}) {
+  const text = localFillFieldText(field);
+  const controlType = normalizeLocalFillLower(field.controlType);
+  if (!text || localFillFieldLooksSensitive(field) || localFillFieldRequiresUpload(field)) return false;
+  if (controlType === 'checkbox') return false;
+  if (/\b(consent|terms|privacy|subscribe|newsletter|marketing emails?|agree|permission)\b/i.test(text)) return false;
+  if (/\b(to recipients?|recipient|bcc|cc)\b/i.test(text)) return false;
+  return true;
+}
+
+function localFillOptionLooksPlaceholder(option = {}) {
+  const text = normalizeLocalFillLower([option.label, option.value].filter(Boolean).join(' '));
+  return !text ||
+    /^(please\s*)?(select|choose|pick)\b/.test(text) ||
+    /^(please\s*)?(select|choose)(\s+one)?(\s+(topic|option|value|country|level|role))?$/.test(text) ||
+    /\b(select one|please select|choose one|pick one)\b/i.test(text);
+}
+
+function chooseLocalFillOption(field = {}, preferences = []) {
+  const options = Array.isArray(field.options) ? field.options : [];
+  const selectable = options.filter((option) => !localFillOptionLooksPlaceholder(option));
+  if (!selectable.length) return '';
+
+  for (const preference of preferences) {
+    const normalizedPreference = normalizeLocalFillLower(preference);
+    const match = selectable.find((option) => {
+      const label = normalizeLocalFillLower(option.label);
+      const value = normalizeLocalFillLower(option.value);
+      return label === normalizedPreference ||
+        value === normalizedPreference ||
+        label.includes(normalizedPreference) ||
+        value.includes(normalizedPreference) ||
+        normalizedPreference.includes(label) ||
+        normalizedPreference.includes(value);
+    });
+    if (match) return normalizeLocalFillText(match.value || match.label);
+  }
+
+  return normalizeLocalFillText(selectable[0].value || selectable[0].label);
+}
+
+function buildLocalFillFallbackValue(field = {}) {
+  if (!localFillFieldAllowsFallback(field)) return '';
+
+  const text = localFillFieldText(field);
+  const controlType = normalizeLocalFillLower(field.controlType);
+  const selectLike = controlType === 'select' || controlType === 'radio';
+
+  if (/\b(first name|given name|forename|fname)\b/i.test(text)) return 'Alex';
+  if (/\b(last name|family name|surname|lname)\b/i.test(text)) return 'Morgan';
+  if (/\b(company|organization|employer|business)\b/i.test(text)) return 'Example Company';
+  if (/\b(job level|seniority|career level|level)\b/i.test(text)) {
+    return selectLike ? chooseLocalFillOption(field, ['manager', 'director', 'executive']) || 'Manager' : 'Manager';
+  }
+  if (/\b(functional role|job function|department|business function|function)\b/i.test(text)) {
+    return selectLike ? chooseLocalFillOption(field, ['operations', 'information technology', 'sales']) || 'Operations' : 'Operations';
+  }
+  if (/\b(job title|work title|role|position|current title)\b/i.test(text)) return 'Manager';
+  if (/\b(phone|mobile|telephone|tel|cell)\b/i.test(text)) return '+1 555 010 0100';
+  if (/\b(zip|postal code|zip code|postcode)\b/i.test(text)) return '10001';
+  if (/\b(city|town)\b/i.test(text)) return 'New York';
+  if (/\b(state|province|region|county)\b/i.test(text)) {
+    return selectLike ? chooseLocalFillOption(field, ['new york', 'california', 'ontario']) || 'New York' : 'New York';
+  }
+  if (/\b(country|nation)\b/i.test(text)) {
+    return selectLike ? chooseLocalFillOption(field, ['united states', 'germany', 'canada']) || 'United States' : 'United States';
+  }
+  if (/\b(email|e-mail)\b/i.test(text)) return 'alex.morgan@example.com';
+  if (/\b(product|solution|service|topic|inquiry|interest|interested)\b/i.test(text)) {
+    return selectLike ? chooseLocalFillOption(field, ['product information', 'general inquiry', 'sales', 'contact sales']) || 'Product Information' : 'Product Information';
+  }
+  if (/\b(contact method|preferred contact|reach you|contact preference)\b/i.test(text)) {
+    return selectLike ? chooseLocalFillOption(field, ['email', 'phone']) || 'Email' : 'Email';
+  }
+  if (/\b(priority|urgency|severity)\b/i.test(text)) {
+    return selectLike ? chooseLocalFillOption(field, ['standard', 'normal', 'medium']) || 'Standard' : 'Standard';
+  }
+  if (/\b(subject|topic|title)\b/i.test(text)) return 'General inquiry';
+  if (controlType === 'textarea' || controlType === 'richtext' || /\b(message body|reply|message|comment|details|how can we help|needs|requirements)\b/i.test(text)) {
+    return 'Thank you for your message. I will follow up shortly.';
+  }
+  if (/\b(full name|your name|legal name|name)\b/i.test(text)) return 'Alex Morgan';
+
+  return '';
+}
+
+function localFillFallbackRequiresReview(field = {}) {
+  const text = localFillFieldText(field);
+  return /\b(first name|given name|forename|last name|family name|surname|full name|legal name|email|e-mail|phone|mobile|telephone|company|organization|employer|business|job title|work title|job level|seniority|functional role|job function|department|country|nation|address|city|state|province|zip|postal code|birth date|date of birth)\b/i.test(text);
+}
+
+function isLikelyPrimaryTextEntrySurface(field = {}, form = {}, formSnapshot = {}) {
+  const text = localFillFieldText(field);
+  const controlType = normalizeLocalFillLower(field.controlType);
+  const pageText = normalizeLocalFillLower(`${formSnapshot.pageTitle || ''} ${form.label || ''} ${form.heading || ''}`);
+  return !normalizeLocalFillText(field.currentValue) &&
+    (controlType === 'textarea' || controlType === 'richtext') &&
+    /\b(message body|reply|compose|body|message|comment|details|how can we help)\b/i.test(`${text} ${pageText}`);
+}
+
+function buildLocalRequiredRescueFields(completion = {}, formSnapshot = {}, analysis = {}, session = {}, attemptedKeys = new Set()) {
+  const form = completion.currentForm || getCurrentFormRecord(formSnapshot);
+  const formId = analysis?.form?.formId || form?.formId || formSnapshot?.currentFormId || '';
+  const fields = Array.isArray(form?.fields) ? form.fields.filter((field) => field.visible !== false) : [];
+  const completed = new Set(Array.isArray(session.completedFields) ? session.completedFields : []);
+
+  return fields
+    .filter((field) => {
+      const fieldKey = buildFormFieldKey(formId, field.targetSid);
+      if (!field?.targetSid ||
+          completed.has(fieldKey) ||
+          Array.from(completed).some((key) => String(key || '').endsWith(`:${field.targetSid}`)) ||
+          attemptedKeys.has(fieldKey)) {
+        return false;
+      }
+      if (normalizeLocalFillText(field.currentValue)) return false;
+      return isFieldRequiredForFill(field, form) ||
+        isLikelyPrimaryTextEntrySurface(field, form, formSnapshot);
+    })
+    .map((field) => {
+      const resolvedValue = buildLocalFillFallbackValue(field);
+      if (!resolvedValue) return null;
+      const requiresReview = localFillFallbackRequiresReview(field);
+      return {
+        ...field,
+        fillable: true,
+        resolvedValue,
+        resolution: 'extension_generic_rescue',
+        resolutionSource: requiresReview ? 'generic-review' : 'extension',
+        resolutionSourceDetail: 'generic-rescue',
+        valueSource: requiresReview ? 'generic-review' : 'generic-safe',
+        requiresReview,
+        reviewReason: requiresReview ? 'generic-required-identity-or-business-field' : '',
+        semantic: field.semantic || { key: 'generic_rescue', role: 'fallback', confidence: 0.5 },
+      };
+    })
+    .filter(Boolean);
+}
+
+function dataEntryActionType(action = {}) {
+  return normalizeLocalFillLower(action.type || action.action || '');
+}
+
+function isDataEntryActionForFillHandoff(action = {}) {
+  return ['type_text', 'fill_field', 'select_option', 'paste_tsv'].includes(dataEntryActionType(action));
+}
+
+function buildEntryPayloadFromAction(action = {}, formSnapshot = {}, options = {}) {
+  const actionType = dataEntryActionType(action);
+  const targetSid = normalizeLocalFillText(action.target || action.semanticId || action.targetSid || '');
+  const value = normalizeLocalFillText(action.value);
+  const currentForm = getCurrentFormRecord(formSnapshot);
+  const fields = Array.isArray(currentForm?.fields) ? currentForm.fields : [];
+  const matchedField = targetSid
+    ? fields.find((field) => field.targetSid === targetSid)
+    : null;
+  const inferredSemanticKey =
+    actionType === 'select_option'
+      ? matchedField?.semantic?.key || ''
+      : matchedField?.semantic?.key || '';
+
+  const entry = {
+    targetSid,
+    label: matchedField?.label || action.description || action.target || '',
+    name: matchedField?.name || '',
+    semanticKey: inferredSemanticKey,
+    controlType: matchedField?.controlType || (actionType === 'select_option' ? 'select' : ''),
+    value,
+    source: options.source || 'handoff',
+  };
+
+  return {
+    onlyProvided: options.onlyProvided !== false,
+    surfaceType: options.surfaceType || inferFormFillSurfaceType(formSnapshot, currentForm),
+    fields: value ? [entry] : [],
+  };
+}
+
+function scoreDataEntryClickFieldMatch(action = {}, field = {}) {
+  const actionTarget = normalizeLocalFillText(action.target || action.semanticId || action.targetSid || '');
+  if (actionTarget && field.targetSid === actionTarget) return 100;
+
+  const actionText = normalizeLocalFillLower([
+    action.description,
+    action.label,
+    action.value,
+  ].filter(Boolean).join(' '));
+  if (!actionText) return 0;
+
+  const fieldText = normalizeLocalFillLower([
+    field.label,
+    field.name,
+    field.ariaLabel,
+    field.placeholder,
+    field.nearbyText,
+    field.groupLabel,
+    field.semantic?.key,
+  ].filter(Boolean).join(' '));
+  if (!fieldText) return 0;
+
+  if (fieldText === actionText) return 80;
+  if (fieldText.includes(actionText) || actionText.includes(fieldText)) return 65;
+
+  const actionTokens = actionText.split(/\s+/).filter((token) => token.length > 2);
+  if (!actionTokens.length) return 0;
+  const fieldTokens = new Set(fieldText.split(/\s+/).filter((token) => token.length > 2));
+  const overlap = actionTokens.filter((token) => fieldTokens.has(token)).length;
+  return overlap ? Math.round((overlap / actionTokens.length) * 50) : 0;
+}
+
+function findCheckboxRadioFieldForClickHandoff(action = {}, formSnapshot = {}) {
+  const currentForm = getCurrentFormRecord(formSnapshot);
+  const fields = Array.isArray(currentForm?.fields) ? currentForm.fields : [];
+  const candidates = fields
+    .filter((field) => field?.visible !== false)
+    .filter((field) => ['checkbox', 'radio'].includes(normalizeLocalFillLower(field.controlType)))
+    .map((field) => ({
+      field,
+      score: scoreDataEntryClickFieldMatch(action, field),
+    }))
+    .filter((candidate) => candidate.score >= 35)
+    .sort((a, b) => b.score - a.score);
+  return candidates[0]?.field || null;
+}
+
+async function executeCheckboxRadioClickHandoff(tabId, token, action = {}, context = {}) {
+  const { formSnapshot } = await collectFormFillContext(tabId);
+  const field = findCheckboxRadioFieldForClickHandoff(action, formSnapshot);
+  if (!field) return null;
+
+  const isCheckbox = normalizeLocalFillLower(field.controlType) === 'checkbox';
+  const providedValue = normalizeLocalFillText(action.value || (isCheckbox ? 'true' : action.description || field.options?.[0]?.label || 'true'));
+  const handoffAction = {
+    ...action,
+    type: isCheckbox ? 'fill_field' : 'select_option',
+    target: field.targetSid,
+    targetSid: field.targetSid,
+    description: field.label || action.description || 'Visible choice field',
+    value: providedValue,
+  };
+  return executeDataEntryHandoff(tabId, token, handoffAction, {
+    ...context,
+    entryPath: context.entryPath || 'explore_click_choice_data_entry_handoff',
+    entrySource: context.entrySource || 'explore-click-choice',
+  });
+}
+
+function buildEntryPayloadFromGmailData(data = {}, mode = 'compose') {
+  const fields = [];
+  if (data.to || data.recipient) {
+    fields.push({
+      label: 'To',
+      semanticKey: 'recipient',
+      value: String(data.to || data.recipient || ''),
+      source: 'gmail-compose-payload',
+    });
+  }
+  if (data.subject) {
+    fields.push({
+      label: 'Subject',
+      semanticKey: 'subject',
+      value: String(data.subject || ''),
+      source: 'gmail-compose-payload',
+    });
+  }
+  if (data.body || data.replyBody || data.message) {
+    fields.push({
+      label: mode === 'reply' ? 'Message Body' : 'Body',
+      semanticKey: 'message',
+      controlType: 'richtext',
+      value: String(data.body || data.replyBody || data.message || ''),
+      source: mode === 'reply' ? 'gmail-reply-payload' : 'gmail-compose-payload',
+    });
+  }
+  return {
+    onlyProvided: true,
+    surfaceType: mode === 'reply' ? 'gmail_reply' : 'gmail_compose',
+    fields,
+  };
+}
+
+async function executeDataEntryHandoff(tabId, token, action = {}, context = {}) {
+  const { formSnapshot } = await collectFormFillContext(tabId);
+  const entryPayload = buildEntryPayloadFromAction(action, formSnapshot, {
+    source: context.entrySource || 'explore-action-handoff',
+    onlyProvided: true,
+  });
+  if (!entryPayload.fields.length) {
+    return {
+      success: false,
+      error: 'Data Entry handoff requires a visible target and value.',
+      blockedDirectDataEntry: true,
+      usedDedicatedFillPath: true,
+    };
+  }
+  const result = await executeFormFillCapability(
+    tabId,
+    context.goal || action.description || 'Enter the provided data into the already-open visible input surface.',
+    token,
+    {
+      autoAdvance: false,
+      maxPages: 1,
+      entryPath: context.entryPath || 'explore_data_entry_handoff',
+      fallbackToOldExplore: false,
+      allowLocalRequiredRescue: false,
+      entryPayload,
+    }
+  );
+  return {
+    ...result,
+    usedDedicatedFillPath: true,
+    dataEntryHandoff: true,
+    blockedDirectDataEntry: true,
+  };
+}
+
+async function executeDirectFormCapabilityAction(tabId, method, payload) {
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    files: ['form_fill_capability.js'],
+  }).catch(() => null);
+
+  const result = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: (actionMethod, actionPayload) => {
+      const capability = globalThis.EnhancivityFormFillCapability;
+      const handler = capability && capability[actionMethod];
+      if (typeof handler !== 'function') {
+        return {
+          success: false,
+          error: `Form capability action "${actionMethod}" is unavailable in the page.`,
+        };
+      }
+      return handler(actionPayload);
+    },
+    args: [method, payload],
+  }).catch((error) => [{ result: { success: false, error: error?.message || String(error) } }]);
+
+  return result?.[0]?.result || { success: false, error: 'Form capability action failed to execute.' };
+}
+
+function normalizeFormCapabilityValue(value) {
+  return String(value == null ? '' : value)
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeFormCapabilityDigits(value) {
+  return String(value || '').replace(/\D+/g, '');
+}
+
+function findCollectedFieldState(formSnapshot = {}, formId, field = {}) {
+  const forms = Array.isArray(formSnapshot?.forms) ? formSnapshot.forms : [];
+  const orderedForms = formId
+    ? [forms.find((entry) => entry?.formId === formId), ...forms.filter((entry) => entry?.formId !== formId)]
+    : forms;
+
+  for (const form of orderedForms.filter(Boolean)) {
+    const fields = Array.isArray(form?.fields) ? form.fields : [];
+    const match = fields.find((entry) => {
+      const sameSid = field.targetSid && entry?.targetSid === field.targetSid;
+      const sameName = field.name && entry?.name && String(entry.name).toLowerCase() === String(field.name).toLowerCase();
+      const sameLabel = field.label && entry?.label && String(entry.label).toLowerCase() === String(field.label).toLowerCase();
+      return sameSid || sameName || sameLabel;
+    });
+    if (match) return match;
+  }
+
+  return null;
+}
+
+function didFormFieldAcceptValue(field = {}, collectedField = null) {
+  if (!collectedField) return false;
+
+  const desired = normalizeFormCapabilityValue(field.resolvedValue);
+  const actual = normalizeFormCapabilityValue(collectedField.currentValue);
+  const semanticKey = normalizeFormCapabilityValue(field.semantic?.key || collectedField.semantic?.key).toLowerCase();
+  const controlType = normalizeFormCapabilityValue(field.controlType || collectedField.controlType).toLowerCase();
+
+  if (controlType === 'checkbox') {
+    return /^(true|yes|1|checked)$/i.test(desired) === /^(true|yes|1|checked)$/i.test(actual);
+  }
+
+  if (controlType === 'masked' || semanticKey === 'phone' || normalizeFormCapabilityValue(field.inputType).toLowerCase() === 'tel') {
+    const desiredDigits = normalizeFormCapabilityDigits(desired);
+    const actualDigits = normalizeFormCapabilityDigits(actual);
+    return !!desiredDigits && !!actualDigits &&
+      (actualDigits.endsWith(desiredDigits.slice(-10)) || desiredDigits.endsWith(actualDigits.slice(-10)));
+  }
+
+  if (controlType === 'select' || controlType === 'radio') {
+    return actual === desired ||
+      actual.toLowerCase().includes(desired.toLowerCase()) ||
+      desired.toLowerCase().includes(actual.toLowerCase());
+  }
+
+  return actual === desired;
+}
+
+async function executeCapabilityField(tabId, field, token, snapshot, goalHint) {
+  const fieldLabel = field.label || field.semantic?.key || field.targetSid;
+  const verifyAcceptance = async () => {
+    const verifiedContext = await collectFormFillContext(tabId);
+    const verifiedField = findCollectedFieldState(verifiedContext.formSnapshot, null, field);
+    const accepted = didFormFieldAcceptValue(field, verifiedField);
+    return {
+      accepted,
+      verifiedContext,
+    };
+  };
+
+  const directResult = await executeDirectFormCapabilityAction(tabId, 'fillField', field);
+  if (directResult?.success) {
+    await waitForDomStable(tabId, 1800, 180);
+    const verification = await verifyAcceptance();
+    if (verification.accepted) {
+      return {
+        success: true,
+        executionPath: 'form_capability_direct',
+        verified: true,
+      };
+    }
+  }
+
+  if (field.controlType === 'checkbox') {
+    const shouldCheck = /^(true|yes|1|checked)$/i.test(String(field.resolvedValue || '').trim());
+    if (!shouldCheck) {
+      return { success: false, skipped: true, reason: 'unchecked-checkbox-not-autofilled' };
+    }
+
+    const result = await executeWithRecovery({
+      type: 'click_element',
+      target: field.targetSid,
+      description: `Enable ${fieldLabel}`,
+    }, {
+      tabId,
+      token,
+      snapshot,
+      recoverySeedSnapshot: snapshot,
+      goal: goalHint || `Enable ${fieldLabel}`,
+      fallbackQuery: fieldLabel,
+      maxRetries: 4,
+      insideFillCapability: true,
+    });
+    if (!result?.success) return result;
+    await waitForDomStable(tabId, 1800, 180);
+    const verification = await verifyAcceptance();
+    return {
+      ...result,
+      success: verification.accepted,
+      verified: verification.accepted,
+      error: verification.accepted ? undefined : `Field "${fieldLabel}" did not retain its value after interaction.`,
+    };
+  }
+
+  if (field.controlType === 'radio' && Array.isArray(field.options) && field.resolvedValue) {
+    const desired = String(field.resolvedValue).toLowerCase();
+    const option = field.options.find((entry) =>
+      String(entry.label || '').toLowerCase().includes(desired) ||
+      String(entry.value || '').toLowerCase() === desired
+    );
+    if (!option?.targetSid) {
+      return { success: false, reason: 'radio-option-not-found' };
+    }
+
+    const result = await executeWithRecovery({
+      type: 'click_element',
+      target: option.targetSid,
+      description: `Select ${option.label || option.value || fieldLabel}`,
+    }, {
+      tabId,
+      token,
+      snapshot,
+      recoverySeedSnapshot: snapshot,
+      goal: goalHint || `Select ${fieldLabel}`,
+      fallbackQuery: option.label || fieldLabel,
+      maxRetries: 4,
+      insideFillCapability: true,
+    });
+    if (!result?.success) return result;
+    await waitForDomStable(tabId, 1800, 180);
+    const verification = await verifyAcceptance();
+    return {
+      ...result,
+      success: verification.accepted,
+      verified: verification.accepted,
+      error: verification.accepted ? undefined : `Field "${fieldLabel}" did not retain its value after interaction.`,
+    };
+  }
+
+  const result = await executeWithRecovery({
+    type: 'fill_field',
+    target: field.targetSid,
+    value: field.resolvedValue,
+    description: `Fill ${fieldLabel}`,
+  }, {
+    tabId,
+    token,
+    snapshot,
+    recoverySeedSnapshot: snapshot,
+    goal: goalHint || `Fill ${fieldLabel}`,
+    fallbackQuery: fieldLabel,
+    maxRetries: 4,
+    insideFillCapability: true,
+  });
+  if (!result?.success) return result;
+
+  await waitForDomStable(tabId, 1800, 180);
+  const verification = await verifyAcceptance();
+  return {
+    ...result,
+    success: verification.accepted,
+    verified: verification.accepted,
+    error: verification.accepted ? undefined : `Field "${fieldLabel}" did not retain its value after interaction.`,
+  };
+}
+
+async function clickFormAdvance(tabId, nextAction, token, snapshot) {
+  const targetSid = nextAction?.targetSid || nextAction?.target || null;
+  if (!targetSid) {
+    return { success: false, error: 'No next-step target was available.' };
+  }
+
+  const directResult = await executeDirectFormCapabilityAction(tabId, 'clickAction', nextAction);
+  if (directResult?.success) {
+    return {
+      success: true,
+      executionPath: 'form_capability_direct',
+    };
+  }
+
+  return executeWithRecovery({
+    type: 'click_element',
+    target: targetSid,
+    description: nextAction?.label || 'Advance to the next form step',
+  }, {
+    tabId,
+    token,
+    snapshot,
+    recoverySeedSnapshot: snapshot,
+    goal: nextAction?.label || 'Advance to the next form step',
+    fallbackQuery: nextAction?.label || 'Next',
+    maxRetries: 4,
+  });
+}
+
+async function executeFormFillCapability(tabId, userGoal, token, options = {}) {
+  const session = getCurrentFormFillSession(tabId);
+  const maxPages = Math.max(1, Math.min(Number(options.maxPages) || 4, 6));
+  const autoAdvance = options.autoAdvance !== false;
+  const allowLocalRequiredRescue = options.allowLocalRequiredRescue !== false;
+  const executionLog = [];
+  const localRescueAttemptedKeys = new Set();
+  session.entryPayload = options.entryPayload || null;
+  logFormFillTelemetry({
+    event: 'start',
+    tabId,
+    entryPath: options.entryPath || 'execute_form_fill_capability',
+    userGoal: String(userGoal || '').slice(0, 180),
+    fallbackToOldExplore: !!options.fallbackToOldExplore,
+  });
+
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+    await notifyFormFillProgress(options, {
+      stepId: 'detect',
+      status: 'processing',
+      detail: pageIndex === 0 ? 'Checking the visible form.' : 'Checking the next form step.',
+    });
+    const { snapshot, formSnapshot, analysis } = await analyzeFormFillCapability(tabId, userGoal, token, session);
+
+    if (!analysis?.activation?.supported) {
+      await notifyFormFillProgress(options, {
+        stepId: 'detect',
+        status: 'error',
+        detail: 'No visible fillable form was detected on this page.',
+      });
+      logFormFillTelemetry({
+        event: 'final',
+        tabId,
+        entryPath: options.entryPath || 'execute_form_fill_capability',
+        surfaceType: inferFormFillSurfaceType(formSnapshot, getCurrentFormRecord(formSnapshot || {})),
+        collectedFields: [],
+        requiredFields: [],
+        valuesResolved: [],
+        actionsRun: executionLog,
+        verificationResult: { verifiedActionCount: 0, requiredEmptyCount: 0, unresolvedRequiredCount: 0, validationCount: 0 },
+        unresolvedAfterRun: [],
+        validationSeen: [],
+        finalOutcome: 'no-form-context',
+        fallbackToOldExplore: !!options.fallbackToOldExplore,
+      });
+      return {
+        success: false,
+        errorType: 'NO_FORM_CONTEXT',
+        error: 'No fillable form was detected on this page.',
+        session,
+      };
+    }
+
+    session.currentStepLabel = analysis?.form?.currentStepLabel || formSnapshot?.currentStepLabel || '';
+    session.unresolvedFields = analysis.unresolvedFields || [];
+    session.skippedFields = mergeFormCapabilityFieldRecords(session.skippedFields, analysis.skippedFields || []);
+    pruneCompletedFieldsForCurrentForm(session, formSnapshot, analysis?.form?.formId || formSnapshot?.currentFormId || '');
+    updateFormFillSessionState(session, formSnapshot, analysis, null);
+    await persistFormFillSession(tabId, session);
+
+    const currentForm = getCurrentFormRecord(formSnapshot || {});
+    const visibleFieldCount = currentForm?.visibleFieldCount || currentForm?.fieldCount || currentForm?.fields?.length || 0;
+    logFormFillTelemetry({
+      event: 'observed',
+      tabId,
+      pageIndex,
+      ...summarizeFormFillTelemetry(formSnapshot, analysis, executionLog, { currentForm }, null, options),
+    });
+    await notifyFormFillProgress(options, {
+      stepId: 'detect',
+      status: 'success',
+      detail: `${visibleFieldCount} visible field${visibleFieldCount === 1 ? '' : 's'} found.`,
+    });
+    await notifyFormFillProgress(options, {
+      stepId: 'analyze',
+      status: 'processing',
+      detail: 'Understanding field meaning and safe values.',
+    });
+    const fillableCount = (analysis.fields || []).filter((field) => field.fillable).length;
+    const blockedCount = (analysis.skippedFields || []).length;
+    await notifyFormFillProgress(options, {
+      stepId: 'analyze',
+      status: blockedCount > 0 ? 'success' : 'success',
+      detail: blockedCount > 0
+        ? `${fillableCount} field${fillableCount === 1 ? '' : 's'} ready, ${blockedCount} skipped safely.`
+        : `${fillableCount} field${fillableCount === 1 ? '' : 's'} ready to fill.`,
+    });
+
+    const pendingSequentialField = (analysis.executionGroups || [])
+      .filter((group) => group.mode === 'sequential')
+      .flatMap((group) => group.fields || [])
+      .find((field) => field.fillable &&
+        !sessionHasCompletedField(session, analysis.form?.formId, field.targetSid) &&
+        !executionLog.some((entry) => entry?.success && entry?.field === field.targetSid));
+
+    if (pendingSequentialField) {
+      await notifyFormFillProgress(options, {
+        stepId: 'fill',
+        status: 'processing',
+        detail: `Filling ${pendingSequentialField.label || pendingSequentialField.targetSid}.`,
+      });
+      const result = await executeCapabilityField(tabId, pendingSequentialField, token, snapshot, userGoal);
+      const fieldKey = buildFormFieldKey(analysis.form?.formId, pendingSequentialField.targetSid);
+      executionLog.push({ field: pendingSequentialField.targetSid, mode: 'sequential', success: !!result?.success });
+
+      if (result?.success) {
+        session.completedFields.push(fieldKey);
+        session.enteredFields.push({
+          fieldKey,
+          targetSid: pendingSequentialField.targetSid,
+          label: pendingSequentialField.label || '',
+          valueSource: pendingSequentialField.valueSource || pendingSequentialField.resolutionSource || 'unresolved',
+        });
+        session.verifiedFields.push(fieldKey);
+        session.dependenciesTriggered.push(pendingSequentialField.targetSid);
+        await persistFormFillSession(tabId, session);
+        await notifyFormFillProgress(options, {
+          stepId: 'fill',
+          status: 'processing',
+          detail: 'Waiting for dependent fields to appear.',
+        });
+        await waitForDomStable(tabId, 2500, 250);
+        continue;
+      }
+
+      await notifyFormFillProgress(options, {
+        stepId: 'fill',
+        status: 'error',
+        detail: result?.error || result?.reason || `Failed to fill ${pendingSequentialField.label || pendingSequentialField.targetSid}.`,
+      });
+      session.failedFields.push({
+        fieldKey,
+        targetSid: pendingSequentialField.targetSid,
+        label: pendingSequentialField.label || '',
+        error: result?.error || result?.reason || 'fill-failed',
+      });
+      await persistFormFillSession(tabId, session);
+      return {
+        success: false,
+        error: result?.error || result?.reason || `Failed to fill ${pendingSequentialField.label || pendingSequentialField.targetSid}.`,
+        executionLog,
+        session,
+      };
+    }
+
+    const parallelGroup = (analysis.executionGroups || []).find((group) => group.mode === 'parallel');
+    if (parallelGroup?.fields?.length) {
+      for (const field of parallelGroup.fields) {
+        const fieldKey = buildFormFieldKey(analysis.form?.formId, field.targetSid);
+        if (sessionHasCompletedField(session, analysis.form?.formId, field.targetSid) ||
+            executionLog.some((entry) => entry?.success && entry?.field === field.targetSid)) {
+          continue;
+        }
+        await notifyFormFillProgress(options, {
+          stepId: 'fill',
+          status: 'processing',
+          detail: `Filling ${field.label || field.targetSid}.`,
+        });
+        const result = await executeCapabilityField(tabId, field, token, snapshot, userGoal);
+        executionLog.push({ field: field.targetSid, mode: 'parallel', success: !!result?.success });
+        if (result?.success) {
+          session.completedFields.push(fieldKey);
+          session.enteredFields.push({
+            fieldKey,
+            targetSid: field.targetSid,
+            label: field.label || '',
+            valueSource: field.valueSource || field.resolutionSource || 'unresolved',
+          });
+          session.verifiedFields.push(fieldKey);
+          await persistFormFillSession(tabId, session);
+        } else if (!result?.skipped) {
+          await notifyFormFillProgress(options, {
+            stepId: 'fill',
+            status: 'error',
+            detail: result?.error || result?.reason || `Failed to fill ${field.label || field.targetSid}.`,
+          });
+          session.failedFields.push({
+            fieldKey,
+            targetSid: field.targetSid,
+            label: field.label || '',
+            error: result?.error || result?.reason || 'fill-failed',
+          });
+          await persistFormFillSession(tabId, session);
+          return {
+            success: false,
+            error: result?.error || result?.reason || `Failed to fill ${field.label || field.targetSid}.`,
+            executionLog,
+            session,
+          };
+        }
+      }
+
+      await waitForDomStable(tabId, 2500, 250);
+    }
+
+    await notifyFormFillProgress(options, {
+      stepId: 'verify',
+      status: 'processing',
+      detail: 'Checking required fields and validation messages.',
+    });
+    const refreshed = await collectFormFillContext(tabId);
+    const completion = assessFormCompletionState(refreshed.formSnapshot, analysis, executionLog, session);
+    const localRescueFields = allowLocalRequiredRescue
+      ? buildLocalRequiredRescueFields(
+          completion,
+          refreshed.formSnapshot,
+          analysis,
+          session,
+          localRescueAttemptedKeys
+        )
+      : [];
+
+    if (localRescueFields.length > 0) {
+      await notifyFormFillProgress(options, {
+        stepId: 'fill',
+        status: 'processing',
+        detail: `Filling ${localRescueFields.length} remaining visible field${localRescueFields.length === 1 ? '' : 's'}.`,
+      });
+
+      for (const field of localRescueFields) {
+        const fieldKey = buildFormFieldKey(analysis.form?.formId || completion.currentForm?.formId || refreshed.formSnapshot?.currentFormId, field.targetSid);
+        localRescueAttemptedKeys.add(fieldKey);
+        const result = await executeCapabilityField(tabId, field, token, refreshed.snapshot, userGoal);
+        executionLog.push({ field: field.targetSid, mode: 'local_required_rescue', success: !!result?.success });
+
+        if (result?.success) {
+          session.completedFields.push(fieldKey);
+          session.enteredFields.push({
+            fieldKey,
+            targetSid: field.targetSid,
+            label: field.label || '',
+            valueSource: field.valueSource || field.resolutionSource || 'unresolved',
+          });
+          session.verifiedFields.push(fieldKey);
+          await persistFormFillSession(tabId, session);
+        } else if (!result?.skipped) {
+          await notifyFormFillProgress(options, {
+            stepId: 'fill',
+            status: 'error',
+            detail: result?.error || result?.reason || `Failed to fill ${field.label || field.targetSid}.`,
+          });
+          session.failedFields.push({
+            fieldKey,
+            targetSid: field.targetSid,
+            label: field.label || '',
+            error: result?.error || result?.reason || 'fill-failed',
+          });
+          await persistFormFillSession(tabId, session);
+          return {
+            success: false,
+            error: result?.error || result?.reason || `Failed to fill ${field.label || field.targetSid}.`,
+            executionLog,
+            session,
+            partial: true,
+          };
+        }
+      }
+
+      await waitForDomStable(tabId, 2200, 220);
+      continue;
+    }
+
+    session.steps.push({
+      formId: analysis.form?.formId || refreshed.formSnapshot?.currentFormId || 'form',
+      stepLabel: session.currentStepLabel || refreshed.formSnapshot?.currentStepLabel || '',
+      requiredEmptyCount: completion.requiredEmpty.length,
+      unresolvedCount: completion.unresolvedRequired.length,
+    });
+    updateFormFillSessionState(session, refreshed.formSnapshot, analysis, completion);
+    await persistFormFillSession(tabId, session);
+
+    const nextStepLabel = session.currentStepLabel || refreshed.formSnapshot?.currentStepLabel || '';
+
+    const advanceActionKey = `${nextStepLabel || 'step'}::${completion.nextButton?.targetSid || completion.nextButton?.label || 'next'}`;
+
+    if (completion.readyToAdvance && autoAdvance && completion.nextButton &&
+        advanceActionKey !== session.lastAdvanceActionKey &&
+        !/\bsubmit|send|pay|purchase|buy|confirm\b/i.test(String(completion.nextButton.label || ''))) {
+      const priorStepLabel = nextStepLabel;
+      await notifyFormFillProgress(options, {
+        stepId: 'advance',
+        status: 'processing',
+        detail: `Clicking ${completion.nextButton.label || 'Next'}.`,
+      });
+      const advance = await clickFormAdvance(tabId, completion.nextButton, token, refreshed.snapshot);
+      executionLog.push({ field: completion.nextButton.targetSid || completion.nextButton.target, mode: 'advance', success: !!advance?.success });
+
+      if (!advance?.success) {
+        await notifyFormFillProgress(options, {
+          stepId: 'advance',
+          status: 'error',
+          detail: advance?.error || 'Failed to advance to the next form step.',
+        });
+        return {
+          success: false,
+          error: advance?.error || 'Failed to advance to the next form step.',
+          executionLog,
+          session,
+        };
+      }
+
+      session.lastAdvanceStepLabel = nextStepLabel;
+      session.lastAdvanceActionKey = advanceActionKey;
+      await notifyFormFillProgress(options, {
+        stepId: 'advance',
+        status: 'success',
+        detail: `${completion.nextButton.label || 'Next'} completed.`,
+      });
+      await waitForDomStable(tabId, 3500, 300);
+
+      const postAdvanceContext = await collectFormFillContext(tabId);
+      const postAdvanceStepLabel = postAdvanceContext.formSnapshot?.currentStepLabel || '';
+      if (analysis?.form?.isMultiStep && priorStepLabel && postAdvanceStepLabel === priorStepLabel) {
+        await notifyFormFillProgress(options, {
+          stepId: 'advance',
+          status: 'error',
+          detail: 'The page did not move to a new step.',
+        });
+        return {
+          success: false,
+          error: 'The form did not advance to a new step after clicking the next action.',
+          executionLog,
+          session,
+          formSnapshot: postAdvanceContext.formSnapshot,
+        };
+      }
+      continue;
+    }
+
+    const statusReport = buildFormCapabilityStatusReport({
+      completion,
+      analysis,
+      session,
+      executionLog,
+    });
+    const hasBlockingIssue =
+      statusReport.status !== 'finished' &&
+      statusReport.status !== 'ready_to_advance';
+    await notifyFormFillProgress(options, {
+      stepId: 'verify',
+      status: statusReport.status === 'needs_user_data' ||
+        statusReport.status === 'needs_upload' ||
+        statusReport.status === 'blocked_validation' ||
+        statusReport.status === 'semantic_mismatch' ||
+        statusReport.status === 'ready_for_review' ||
+        statusReport.status === 'no_verified_actions'
+        ? 'error'
+        : 'success',
+      detail: statusReport.summary,
+    });
+    logFormFillTelemetry({
+      event: 'final',
+      tabId,
+      ...summarizeFormFillTelemetry(refreshed.formSnapshot, analysis, executionLog, completion, statusReport, options),
+    });
+    return {
+      success: !hasBlockingIssue,
+      partial: hasBlockingIssue,
+      executionLog,
+      session,
+      analysis,
+      formSnapshot: refreshed.formSnapshot,
+      completion,
+      statusReport,
+    };
+  }
+
+  await notifyFormFillProgress(options, {
+    stepId: 'verify',
+    status: 'error',
+    detail: 'Fill stopped after reaching the page-step limit.',
+  });
+  return {
+    success: false,
+    error: 'Form fill stopped after reaching the page-step limit.',
+    session,
+    partial: true,
+    executionLog,
+  };
+}
+
+async function runDedicatedFillCapability(tabId, userGoal, token, options = {}) {
+  const hudEnabled = options.showHud !== false;
+  const hudSteps = [
+    { id: 'detect', label: 'Checking visible fields' },
+    { id: 'analyze', label: 'Understanding field meaning' },
+    { id: 'fill', label: 'Filling safe values' },
+    { id: 'advance', label: 'Continuing when ready' },
+    { id: 'verify', label: 'Verifying completion truthfully' },
+  ];
+
+  if (hudEnabled) {
+    await hudShow(tabId, 'Fill', hudSteps);
+  }
+
+  const result = await executeFormFillCapability(
+    tabId,
+    userGoal || 'Fill the visible form from my memory.',
+    token,
+    {
+      ...options,
+      autoAdvance: options.autoAdvance !== false,
+      entryPath: options.entryPath || 'trigger_fill_action',
+      fallbackToOldExplore: false,
+      onProgress: hudEnabled
+        ? async ({ stepId, status, detail, label }) => {
+            await hudUpdate(tabId, stepId, status, detail, label);
+          }
+        : options.onProgress,
+    }
+  ).catch((error) => ({
+    success: false,
+    error: error?.message || 'Fill failed unexpectedly.',
+  }));
+
+  if (hudEnabled && !result?.statusReport && result?.errorType === 'NO_FORM_CONTEXT') {
+    await hudUpdate(tabId, 'verify', 'error', 'No visible fillable form was detected.');
+  }
+
+  if (hudEnabled) {
+    setTimeout(() => {
+      hudHide(tabId).catch(() => {});
+    }, result?.success ? 1800 : 2600);
+  }
+
+  return {
+    ...result,
+    invocation: 'fill_direct',
+    usedDedicatedFillPath: true,
+  };
+}
+
 // Placeholder URL patterns — these are template URLs, not real websites
 const PLACEHOLDER_URL_PATTERNS = [
   'your-', 'example.', 'placeholder', 'instance-url', 'xxx.',
@@ -3676,7 +6263,608 @@ function isPlaceholderUrl(url) {
   return PLACEHOLDER_URL_PATTERNS.some(p => lower.includes(p));
 }
 
-async function executeExploreAction(tabId, action, token, _retryCount = 0) {
+function dedupeRecoveryQueries(queries = []) {
+  return [...new Set(
+    (queries || [])
+      .filter(Boolean)
+      .map((value) => String(value).trim())
+      .filter(Boolean)
+  )];
+}
+
+function buildIntentQueries(text = '') {
+  const raw = String(text || '').trim();
+  if (!raw) return [];
+
+  const queries = [raw];
+  const actionMatch = raw.match(/\b(?:click|open|read|select|choose|press|focus|type into|fill)\s+(?:the\s+)?(.+)/i);
+  if (actionMatch?.[1]) {
+    const actionTail = actionMatch[1]
+      .replace(/\b(after|before|behind|without|with|once|when)\b.*$/i, ' ')
+      .replace(/[.:]+$/g, ' ')
+      .trim();
+    if (actionTail) queries.push(actionTail);
+
+    const stripped = actionTail
+      .replace(/\b(button|link|field|textbox|input|dropdown|option|result|modal|page|changes?)\b/ig, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (stripped) queries.push(stripped);
+  }
+
+  return dedupeRecoveryQueries(queries);
+}
+
+function normalizeRecoveryText(value) {
+  return String(value || '')
+    .replace(/[^\w\s-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function scoreSemanticRecoveryCandidate(candidate, query, actionType = '') {
+  const normalizedQuery = normalizeRecoveryText(query);
+  if (!normalizedQuery) return Number.NEGATIVE_INFINITY;
+
+  const combinedText = normalizeRecoveryText([
+    candidate?.text,
+    candidate?.context,
+    candidate?.attrs?.ariaLabel,
+    candidate?.attrs?.name,
+    candidate?.attrs?.title,
+    candidate?.section,
+  ].filter(Boolean).join(' '));
+
+  if (!combinedText) return Number.NEGATIVE_INFINITY;
+
+  const queryTokens = normalizedQuery.split(' ').filter((token) => token.length > 1);
+  const sharedTokens = queryTokens.filter((token) => combinedText.includes(token));
+
+  let score = 0;
+  if (combinedText === normalizedQuery) score += 100;
+  if (combinedText.includes(normalizedQuery)) score += 70;
+  if (normalizedQuery.includes(combinedText) && combinedText.length >= 3) score += 30;
+  score += sharedTokens.length * 10;
+
+  const typeText = String(candidate?.type || candidate?.attrs?.role || '').toLowerCase();
+  if (actionType === 'click_element' && (typeText.includes('button') || typeText.includes('link'))) score += 6;
+  if (actionType === 'read_element' && (typeText.includes('link') || typeText.includes('button'))) score += 4;
+
+  if (queryTokens.length > 0 && sharedTokens.length === queryTokens.length) {
+    score += 15;
+  }
+
+  return score;
+}
+
+function findSemanticRecoveryTargetInSnapshot(snapshot, queries, actionType = '') {
+  const elements = Array.isArray(snapshot?.semanticElements) ? snapshot.semanticElements : [];
+  let best = null;
+
+  for (const query of queries) {
+    for (const candidate of elements) {
+      const score = scoreSemanticRecoveryCandidate(candidate, query, actionType);
+      if (!Number.isFinite(score) || score < 25) continue;
+
+      if (!best || score > best.score) {
+        best = { candidate, query, score };
+      }
+    }
+  }
+
+  if (!best) return null;
+
+  return {
+    action: {
+      type: actionType,
+      target: best.candidate.sid,
+    },
+    query: best.query,
+    score: best.score,
+  };
+}
+
+function deriveRecoveryQueries(action, snapshot, context = {}) {
+  const seedSnapshot = context.recoverySeedSnapshot || context.seedSnapshot || snapshot || null;
+  const queries = [];
+  const target = seedSnapshot?.semanticElements?.find((element) => element?.sid === action?.target) ||
+    snapshot?.semanticElements?.find((element) => element?.sid === action?.target) ||
+    null;
+  const targetParts = [
+    target?.text,
+    target?.attrs?.ariaLabel,
+    target?.attrs?.name,
+    target?.attrs?.placeholder,
+    target?.attrs?.title,
+    context?.targetLabel,
+    context?.fallbackQuery,
+  ];
+
+  if (action?.description) {
+    queries.push(...buildIntentQueries(action.description));
+  }
+  if (context?.goal) {
+    queries.push(...buildIntentQueries(context.goal));
+  }
+  if (context?.goalHint) {
+    queries.push(...buildIntentQueries(context.goalHint));
+  }
+  for (const value of targetParts) {
+    if (value) queries.push(value);
+  }
+
+  return dedupeRecoveryQueries(queries);
+}
+
+async function resolveSemanticRecoveryTarget(tabId, action, snapshot, context = {}) {
+  const queries = deriveRecoveryQueries(action, snapshot, context);
+  const localMatch = findSemanticRecoveryTargetInSnapshot(snapshot, queries, action?.type || '');
+  if (localMatch?.action?.target) {
+    return {
+      action: {
+        ...action,
+        target: localMatch.action.target,
+      },
+      query: localMatch.query,
+      score: localMatch.score,
+      candidates: [],
+    };
+  }
+
+  for (const query of queries) {
+    try {
+      const resolved = await executeExploreActionCore(tabId, {
+        type: 'resolve_element',
+        target: query,
+        value: query,
+        description: `Resolve fallback target for "${query}"`,
+      }, context.token);
+
+      if (resolved?.success && resolved?.resolvedSid) {
+        return {
+          action: {
+            ...action,
+            target: resolved.resolvedSid,
+          },
+          query,
+          candidates: resolved.candidates || [],
+        };
+      }
+    } catch (err) {
+      console.warn('[Recovery] Semantic target resolution failed:', err.message);
+    }
+  }
+
+  return null;
+}
+
+async function replanAction(originalAction, snapshot, context = {}) {
+  if (!context?.tabId || !originalAction) return null;
+
+  const semanticFallback = await resolveSemanticRecoveryTarget(context.tabId, originalAction, snapshot, context);
+  if (semanticFallback?.action?.target) {
+    return {
+      ...semanticFallback.action,
+      description: originalAction.description || context.goal || semanticFallback.query,
+      _replannedFrom: originalAction.target || null,
+      _replannedQuery: semanticFallback.query,
+    };
+  }
+
+  return null;
+}
+
+async function applyRecoveryPlan(plan, action, context = {}) {
+  const response = {
+    recovered: false,
+    nextAction: action,
+    nextSnapshot: context.liveSnapshot || context.previousSnapshot || null,
+    details: {},
+    partialResult: null,
+  };
+
+  if (!plan || !context?.tabId && plan.type !== 'allow_partial' && plan.type !== 'retry') {
+    return response;
+  }
+
+  switch (plan.type) {
+    case 'dismiss_modal': {
+      const modalSnapshot = response.nextSnapshot || await takePageSnapshot(context.tabId);
+      const dismissal = await tryDismissModal(modalSnapshot, context.tabId, context.token);
+      response.details = { method: dismissal?.method || null };
+      response.recovered = !!dismissal?.dismissed;
+      if (response.recovered) {
+        response.nextSnapshot = await takePageSnapshot(context.tabId);
+      }
+      return response;
+    }
+
+    case 'refresh_and_rebind': {
+      const freshSnapshot = await takePageSnapshot(context.tabId);
+      response.nextSnapshot = freshSnapshot;
+      const rebindSourceSnapshot = context.recoverySeedSnapshot || context.previousSnapshot;
+
+      if (rebindSourceSnapshot) {
+        const rebound = tryRebindGroundingTarget(action, rebindSourceSnapshot, freshSnapshot);
+        if (rebound?.target) {
+          response.recovered = true;
+          response.nextAction = {
+            ...action,
+            target: rebound.target,
+          };
+          response.details = rebound;
+          return response;
+        }
+      }
+
+      const replanned = await replanAction(action, freshSnapshot, context);
+      if (replanned) {
+        response.recovered = true;
+        response.nextAction = replanned;
+        response.details = {
+          replanned: true,
+          previousTarget: action?.target || null,
+          nextTarget: replanned.target || null,
+          query: replanned._replannedQuery || null,
+        };
+      }
+      return response;
+    }
+
+    case 'semantic_fallback':
+    case 'refresh_context': {
+      const freshSnapshot = await takePageSnapshot(context.tabId);
+      response.nextSnapshot = freshSnapshot;
+      const replanned = await replanAction(action, freshSnapshot, context);
+      if (replanned) {
+        response.recovered = true;
+        response.nextAction = replanned;
+        response.details = {
+          replanned: true,
+          previousTarget: action?.target || null,
+          nextTarget: replanned.target || null,
+          query: replanned._replannedQuery || null,
+        };
+      }
+      return response;
+    }
+
+    case 'allow_partial': {
+      const partialResult = ExecutionRecovery.materializeMissingOutputs(
+        context.requiredOutputs || plan.missingOutputs || [],
+        context.structuredData || {}
+      );
+      response.recovered = partialResult.hasStructuredData || partialResult.partial;
+      response.partialResult = partialResult;
+      response.details = {
+        missingOutputs: partialResult.missingOutputs,
+      };
+      return response;
+    }
+
+    case 'retry':
+      response.recovered = true;
+      return response;
+
+    default:
+      return response;
+  }
+}
+
+async function executeWithRecovery(action, context = {}) {
+  const executeAction = typeof context.executeAction === 'function'
+    ? context.executeAction
+    : (context?.tabId
+      ? (nextAction, executionContext) => executeSbiAwareAction(executionContext.tabId, nextAction, executionContext.token, executionContext)
+      : null);
+  if (!executeAction) {
+    return {
+      success: false,
+      error: 'No recovery executor was provided.',
+      errorType: ExecutionRecovery.FAILURE_TYPES.UNKNOWN,
+      controlledFailure: true,
+    };
+  }
+
+  const maxRetries = Math.min(Math.max(Number(context.maxRetries || 3), 1), 5);
+  const recovery = {
+    attempts: [],
+    retriesUsed: 0,
+    replanned: false,
+    missingOutputs: [],
+    finalFailureType: null,
+  };
+
+  let workingAction = action ? { ...action } : {};
+  let executionTabId = toPositiveTabId(context.tabId);
+  const recoverySeedSnapshot = context.snapshot || null;
+  let previousSnapshot = context.snapshot || null;
+  let liveSnapshot = previousSnapshot;
+  let lastFailureResult = null;
+  let lastActionEnvelope = buildBrowserActionEnvelope(workingAction, {
+    ...context,
+    tabId: executionTabId || context.tabId,
+    snapshot: context.snapshot || null,
+  });
+
+  const recordRecoveryAttempt = (attemptNumber, failureType, plan, outcome) => {
+    recovery.attempts.push({
+      attempt: attemptNumber,
+      failureType,
+      planType: plan?.type || null,
+      recovered: !!outcome?.recovered,
+      details: outcome?.details || {},
+    });
+    recovery.retriesUsed = recovery.attempts.length;
+    if (outcome?.details?.replanned) {
+      recovery.replanned = true;
+    }
+  };
+
+  for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
+    if (!liveSnapshot && executionTabId && workingAction?.type !== 'navigate') {
+      try {
+        liveSnapshot = await takePageSnapshot(executionTabId);
+      } catch {}
+    }
+
+    lastActionEnvelope = buildBrowserActionEnvelope(workingAction, {
+      ...context,
+      tabId: executionTabId || context.tabId,
+      snapshot: liveSnapshot || previousSnapshot || context.snapshot || null,
+    });
+
+    const targetEl = liveSnapshot?.semanticElements?.find((element) => element?.sid === workingAction?.target) || null;
+    const targetActuallyBlockedByModal = targetEl && !targetEl.inModal
+      ? await isTargetActuallyBlockedByModal(executionTabId, workingAction?.target)
+      : false;
+    const needsModalRecovery =
+      !context.disableModalRecovery &&
+      executionTabId &&
+      liveSnapshot &&
+      ['click_element', 'type_text', 'read_element', 'select_option', 'resolve_element', 'fill_field'].includes(workingAction?.type) &&
+      (liveSnapshot?.hasOpenModal || liveSnapshot?.semanticElements?.some((element) => element?.inModal)) &&
+      !!targetEl &&
+      !targetEl.inModal &&
+      targetActuallyBlockedByModal;
+
+    if (needsModalRecovery) {
+      const modalFailureType = ExecutionRecovery.classifyFailure(null, previousSnapshot, {
+        ...context,
+        action: workingAction,
+        previousSnapshot,
+        liveSnapshot,
+        recoverySeedSnapshot,
+      });
+      const modalPlan = ExecutionRecovery.recoveryEngine(modalFailureType, workingAction, {
+        ...context,
+        action: workingAction,
+        attempt,
+        previousSnapshot,
+        liveSnapshot,
+        recoverySeedSnapshot,
+      });
+      const modalOutcome = await applyRecoveryPlan(modalPlan, workingAction, {
+        ...context,
+        action: workingAction,
+        attempt,
+        previousSnapshot,
+        liveSnapshot,
+        recoverySeedSnapshot,
+      });
+      recordRecoveryAttempt(attempt, modalFailureType, modalPlan, modalOutcome);
+
+      if (!modalOutcome.recovered) {
+        recovery.finalFailureType = modalFailureType;
+        return {
+          success: false,
+          error: 'A blocking modal prevented the action and could not be dismissed.',
+          errorType: modalFailureType,
+          controlledFailure: true,
+          executedAction: workingAction,
+          actionEnvelope: lastActionEnvelope,
+          recovery,
+        };
+      }
+
+      liveSnapshot = modalOutcome.nextSnapshot || liveSnapshot;
+      previousSnapshot = liveSnapshot || previousSnapshot;
+      if (modalOutcome.nextAction) {
+        workingAction = modalOutcome.nextAction;
+      }
+      continue;
+    }
+
+    if (executionTabId &&
+        workingAction?.target &&
+        SID_TARGETED_ACTIONS.has(workingAction.type)) {
+      const groundingCheck = await validatePreActionGrounding(executionTabId, workingAction, previousSnapshot);
+      if (groundingCheck?.stale) {
+        liveSnapshot = groundingCheck.freshSnapshot || liveSnapshot;
+        const stalePlan = ExecutionRecovery.recoveryEngine(ExecutionRecovery.FAILURE_TYPES.STALE_ELEMENT, workingAction, {
+          ...context,
+          action: workingAction,
+          attempt,
+          previousSnapshot,
+          liveSnapshot,
+          recoverySeedSnapshot,
+          semanticQueries: deriveRecoveryQueries(workingAction, previousSnapshot, context),
+        });
+        const staleOutcome = await applyRecoveryPlan(stalePlan, workingAction, {
+          ...context,
+          action: workingAction,
+          attempt,
+          previousSnapshot,
+          liveSnapshot,
+          recoverySeedSnapshot,
+        });
+        const staleAttemptOutcome = {
+          ...staleOutcome,
+          details: {
+            ...staleOutcome?.details,
+            staleReason: groundingCheck.staleReason || null,
+            staleByEpoch: !!groundingCheck.staleByEpoch,
+            staleByGrounding: !!groundingCheck.staleByGrounding,
+            previousEpoch: groundingCheck.actionEpoch || null,
+            currentEpoch: groundingCheck.liveEpoch || null,
+          },
+        };
+        recordRecoveryAttempt(attempt, ExecutionRecovery.FAILURE_TYPES.STALE_ELEMENT, stalePlan, staleAttemptOutcome);
+
+        if (!staleOutcome.recovered) {
+          const replannedAction = await replanAction(workingAction, liveSnapshot || previousSnapshot, {
+            ...context,
+            action: workingAction,
+            tabId: executionTabId || context.tabId,
+            recoverySeedSnapshot,
+          });
+          if (replannedAction) {
+            recovery.replanned = true;
+            workingAction = replannedAction;
+            previousSnapshot = liveSnapshot || previousSnapshot;
+            await new Promise((resolve) => setTimeout(resolve, Math.min(attempt * 250, 1000)));
+            continue;
+          }
+
+          recovery.finalFailureType = ExecutionRecovery.FAILURE_TYPES.STALE_ELEMENT;
+          return {
+            success: false,
+            error: 'The target element went stale and could not be safely rebound.',
+            errorType: ExecutionRecovery.FAILURE_TYPES.STALE_ELEMENT,
+            controlledFailure: true,
+            executedAction: workingAction,
+            actionEnvelope: lastActionEnvelope,
+            recovery,
+          };
+        }
+
+        if (staleOutcome.nextAction) {
+          workingAction = staleOutcome.nextAction;
+        }
+        previousSnapshot = liveSnapshot || previousSnapshot;
+        continue;
+      }
+    }
+
+    const actionResult = await executeAction(workingAction, {
+      ...context,
+      tabId: executionTabId || context.tabId,
+      action: workingAction,
+      actionEnvelope: lastActionEnvelope,
+      browserState: lastActionEnvelope?.browserState || null,
+      snapshot: liveSnapshot || previousSnapshot || context.snapshot || null,
+    });
+    const trackedActionTabId = resolveTrackedTabId(executionTabId || context.tabId, actionResult);
+    if (trackedActionTabId) {
+      executionTabId = trackedActionTabId;
+    }
+
+    if (actionResult?.success) {
+      return {
+        ...(!toPositiveTabId(actionResult?.tabId) && trackedActionTabId ? { tabId: trackedActionTabId } : {}),
+        ...actionResult,
+        executedAction: workingAction,
+        actionEnvelope: lastActionEnvelope,
+        recovery,
+      };
+    }
+
+    lastFailureResult = actionResult || null;
+
+    if (actionResult?.snapshotAfter) {
+      liveSnapshot = actionResult.snapshotAfter;
+    } else if (executionTabId && workingAction?.type !== 'navigate') {
+      try {
+        liveSnapshot = await takePageSnapshot(executionTabId);
+      } catch {}
+    }
+
+    const failureContext = {
+      ...context,
+      tabId: executionTabId || context.tabId,
+      action: workingAction,
+      actionResult,
+      attempt,
+      previousSnapshot,
+      liveSnapshot,
+      recoverySeedSnapshot,
+      semanticQueries: deriveRecoveryQueries(workingAction, previousSnapshot || liveSnapshot, context),
+    };
+
+    const failureType = ExecutionRecovery.classifyFailure(actionResult?.error || actionResult, previousSnapshot, failureContext);
+    const plan = ExecutionRecovery.recoveryEngine(failureType, workingAction, failureContext);
+    const outcome = await applyRecoveryPlan(plan, workingAction, failureContext);
+    recordRecoveryAttempt(attempt, failureType, plan, outcome);
+
+    if (outcome.partialResult) {
+      recovery.missingOutputs = outcome.partialResult.missingOutputs.slice();
+      return {
+        success: true,
+        partial: true,
+        goalResult: actionResult?.goalResult || actionResult?.error || 'Returned best-effort structured data with explicit missing fields.',
+        structuredData: outcome.partialResult.structuredData,
+        missingOutputs: outcome.partialResult.missingOutputs,
+        errorType: failureType,
+        controlledFailure: true,
+        executedAction: workingAction,
+        actionEnvelope: lastActionEnvelope,
+        recovery,
+      };
+    }
+
+    if (outcome.recovered) {
+      workingAction = outcome.nextAction || workingAction;
+      liveSnapshot = outcome.nextSnapshot || liveSnapshot;
+      previousSnapshot = liveSnapshot || previousSnapshot;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(attempt * 250, 1000)));
+      continue;
+    }
+
+    if (recovery.attempts.length >= 1 && (executionTabId || context.tabId)) {
+      const replannedAction = await replanAction(workingAction, liveSnapshot || previousSnapshot, {
+        ...context,
+        action: workingAction,
+        tabId: executionTabId || context.tabId,
+        recoverySeedSnapshot,
+      });
+      if (replannedAction) {
+        recovery.replanned = true;
+        workingAction = replannedAction;
+        previousSnapshot = liveSnapshot || previousSnapshot;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(attempt * 250, 1000)));
+        continue;
+      }
+    }
+
+    if (attempt >= maxRetries) {
+      recovery.finalFailureType = failureType;
+      return {
+        ...(actionResult || {}),
+        success: false,
+        errorType: failureType,
+        controlledFailure: true,
+        executedAction: workingAction,
+        recovery,
+      };
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, Math.min(attempt * 250, 1000)));
+  }
+
+  return {
+    ...(lastFailureResult || {}),
+    success: false,
+    error: lastFailureResult?.error || 'Action execution failed after recovery attempts.',
+    errorType: recovery.finalFailureType || ExecutionRecovery.FAILURE_TYPES.UNKNOWN,
+    controlledFailure: true,
+    executedAction: workingAction,
+    actionEnvelope: lastActionEnvelope,
+    recovery,
+  };
+}
+
+async function executeExploreActionCore(tabId, action, token, _retryCount = 0, context = {}) {
   // WAIT FOR TAB: Ensure tab is accessible before any operation.
   // This prevents "Tabs cannot be edited right now" when user is switching tabs.
   const tabStatus = await waitForTabReady(tabId, 8000);
@@ -3691,6 +6879,20 @@ async function executeExploreAction(tabId, action, token, _retryCount = 0) {
   }
 
   try {
+    if (action.type === 'switch_tab') {
+      const normalizedAction = normalizeActionForSbiExecution(action);
+      const actionEnvelope = buildBrowserActionEnvelope(normalizedAction, {
+        tabId,
+        snapshot: null,
+        goal: action.description || 'Switch to another tab',
+      });
+      return executeSbiSwitchTabAction(tabId, actionEnvelope, normalizedAction, {
+        tabId,
+        token,
+        goal: action.description || 'Switch to another tab',
+      });
+    }
+
     // AUTH GATE PRE-CHECK: Before any DOM-interactive action, verify we're not on an auth page.
     // This catches session expiry mid-task (user gets redirected to login).
     if (['click_element', 'type_text', 'fill_field', 'read_element', 'select_option'].includes(action.type)) {
@@ -3735,92 +6937,43 @@ async function executeExploreAction(tabId, action, token, _retryCount = 0) {
     }
 
     if (action.type === 'navigate') {
-      // Navigate to URL
-      const url = action.target || action.value;
-      if (!url) return { success: false, error: 'No URL provided for navigate' };
-      if (isPlaceholderUrl(url)) {
-        return { success: false, error: 'BLOCKED: This appears to be a placeholder URL, not a real website. Ask the user for the actual URL.' };
-      }
-      if (!isAllowedForExplore(url)) {
-        return { success: false, error: `BLOCKED: Domain not allowed for exploration: ${url}` };
-      }
+      return executeNavigateActionCore(tabId, action.target || action.value);
+    }
 
-      // ── TAB SWIPE SYSTEM ──────────────────────────────────────
-      // Instead of always overwriting the current tab, check if this is
-      // a cross-domain navigation. If so, preserve the current tab and
-      // either switch to an existing tab with that domain or open a new one.
-      // This prevents losing the source page (e.g., Gmail) when navigating
-      // to a target page (e.g., Excel Online) during data transfer tasks.
-      let targetTabId = tabId;
-      let currentHost = '';
-      let targetHost = '';
-      try {
-        const currentTab = await chrome.tabs.get(tabId);
-        currentHost = new URL(currentTab.url || '').hostname.toLowerCase();
-        targetHost = new URL(url).hostname.toLowerCase();
-      } catch {}
-
-      const isCrossDomain = currentHost && targetHost && currentHost !== targetHost;
-
-      if (isCrossDomain) {
-        // Cross-domain: look for an existing tab with the target domain
-        const allTabs = await chrome.tabs.query({ currentWindow: true });
-        const existingTab = allTabs.find(t => {
-          if (t.id === tabId) return false; // Don't match the source tab
-          try { return new URL(t.url).hostname.toLowerCase() === targetHost; } catch { return false; }
+    if (!context.insideFillCapability && action.type === 'click_element') {
+      const choiceHandoff = await executeCheckboxRadioClickHandoff(tabId, token, action, {
+        ...context,
+        entryPath: 'explore_click_choice_data_entry_handoff',
+        entrySource: 'explore-click-choice',
+      });
+      if (choiceHandoff) {
+        logFormFillTelemetry({
+          event: 'data-entry-handoff',
+          tabId,
+          entryPath: 'explore_action',
+          actionType: action.type,
+          target: action.target || null,
+          fallbackToOldExplore: false,
+          fieldFamily: 'checkbox_or_radio',
         });
-
-        if (existingTab) {
-          // Tab with target domain already open — switch to it and navigate
-          await chrome.tabs.update(existingTab.id, { active: true, url });
-          targetTabId = existingTab.id;
-          console.log(`[Explore] Tab Swipe: reused existing tab ${targetTabId} for ${targetHost} (source tab ${tabId} preserved)`);
-        } else {
-          // No existing tab — open a new one, preserve the source tab
-          const newTab = await chrome.tabs.create({ url, active: true });
-          targetTabId = newTab.id;
-          console.log(`[Explore] Tab Swipe: created new tab ${targetTabId} for ${targetHost} (source tab ${tabId} preserved)`);
-        }
-      } else {
-        // Same domain or unknown: navigate within the same tab (existing behavior)
-        await chrome.tabs.update(tabId, { url });
+        return choiceHandoff;
       }
+    }
 
-      await waitForTabLoad(targetTabId, 15000, 500); // 500ms after load for SPA rendering
-
-      // Get the ACTUAL loaded URL (chrome.tabs.update returns before navigation)
-      const loadedTab = await chrome.tabs.get(targetTabId);
-      const actualUrl = loadedTab.url || url;
-
-      // Re-inject DOM interaction scripts with retry (Reddit/SPAs may need a moment)
-      // Side panel UI persists — only content scripts need re-injection
-      const scriptsToInject = ['content_explore.js', HUD_SCRIPT];
-      for (const script of scriptsToInject) {
-        for (let attempt = 0; attempt < 2; attempt++) {
-          try {
-            await chrome.scripting.executeScript({
-              target: { tabId: targetTabId },
-              files: [script],
-            });
-            console.log(`[Explore] Injected ${script} on`, actualUrl);
-            break;
-          } catch (injectErr) {
-            console.warn(`[Explore] ${script} inject attempt ${attempt + 1} failed:`, injectErr.message);
-            if (attempt === 0) await new Promise(r => setTimeout(r, 500));
-          }
-        }
-      }
-
-      // Brief delay to ensure content script listeners are registered
-      await new Promise(r => setTimeout(r, 200));
-
-      return {
-        success: true,
-        observation: `Navigated to ${actualUrl}`,
-        newUrl: actualUrl,
-        // Signal the exploration loop that the active tab changed
-        newTabId: isCrossDomain ? targetTabId : undefined,
-      };
+    if (!context.insideFillCapability && isDataEntryActionForFillHandoff(action)) {
+      logFormFillTelemetry({
+        event: 'data-entry-handoff',
+        tabId,
+        entryPath: 'explore_action',
+        actionType: action.type,
+        target: action.target || null,
+        fallbackToOldExplore: false,
+      });
+      return executeDataEntryHandoff(tabId, token, action, {
+        ...context,
+        entryPath: 'explore_action_data_entry_handoff',
+        entrySource: 'explore-action',
+      });
     }
 
     // resolve_element: multi-signal element resolution, returns best match SID
@@ -3855,14 +7008,10 @@ async function executeExploreAction(tabId, action, token, _retryCount = 0) {
         }, 'content_explore.js');
         return result || { success: false, error: 'No response from type_text' };
       }
-      // Fallback: no target SID — use old stageAction path
-      const goal = action.value || action.description || '';
-      const result = await stageAction(tabId, goal, 'forms', token);
       return {
-        success: result?.success || false,
-        observation: result?.success
-          ? 'Form fields filled successfully'
-          : (result?.error || 'Form filling failed'),
+        success: false,
+        error: 'Fill field execution requires a resolved visible target; legacy form exploration fallback is disabled for Fill.',
+        blockedLegacyFallback: true,
       };
     }
 
@@ -3895,11 +7044,26 @@ async function executeExploreAction(tabId, action, token, _retryCount = 0) {
       const delay = (_retryCount + 1) * 1000; // 1s, 2s, 3s backoff
       console.warn(`[Explore] Transient Chrome error: "${err.message}". Retrying in ${delay}ms (attempt ${_retryCount + 1}/3)...`);
       await new Promise(r => setTimeout(r, delay));
-      return executeExploreAction(tabId, action, token, _retryCount + 1);
+      return executeExploreActionCore(tabId, action, token, _retryCount + 1, context);
     }
     return { success: false, error: err.message || 'Action execution failed' };
   }
 }
+
+async function executeExploreAction(tabId, action, token, options = {}) {
+  return executeWithRecovery(action, {
+    ...options,
+    tabId,
+    token,
+    snapshot: options?.snapshot || null,
+    executeAction: (nextAction, executionContext) =>
+      executeSbiAwareAction(executionContext.tabId, nextAction, executionContext.token, executionContext),
+  });
+}
+
+globalThis.executeWithRecovery = executeWithRecovery;
+globalThis.classifyFailure = ExecutionRecovery.classifyFailure;
+globalThis.replanAction = replanAction;
 
 // Global abort flag — set by explore_cancel handler, checked by the step loop
 let explorationAborted = false;
@@ -3989,12 +7153,12 @@ function shouldTrackSessionActionHistory(action) {
   return !!action?.type && !skippedActionTypes.has(action.type);
 }
 
-async function executeExploreActionWithHistory(tabId, action, token, step = null) {
-  const actionResult = await executeExploreAction(tabId, action, token);
+async function executeExploreActionWithHistory(tabId, action, token, step = null, options = {}) {
+  const actionResult = await executeExploreAction(tabId, action, token, options);
   if (!shouldTrackSessionActionHistory(action)) {
     return actionResult;
   }
-  const historyTabId = actionResult?.newTabId || tabId;
+  const historyTabId = resolveTrackedTabId(tabId, actionResult);
   const pageUrl = await resolveSessionActionHistoryUrl(historyTabId, actionResult);
   await appendSessionActionHistory({
     step,
@@ -4099,6 +7263,12 @@ function generateCheckpoint(stepLog, goal) {
 // NEVER force-stops — only hints to the AI. No false-positive risk.
 function detectGoalCompletionSignals(goal, preActionSnapshot, postActionSnapshot, lastAction) {
   if (!postActionSnapshot || !lastAction) return null;
+  if (ExploreCompletionUtils?.isFlightSearchGoal?.(goal)) {
+    return ExploreCompletionUtils.buildFlightCompletionHint({
+      goal,
+      postActionSnapshot,
+    }) || null;
+  }
   const chatHint = ExploreCompletionUtils?.buildChatCompletionHint?.({
     goal,
     preActionSnapshot,
@@ -4185,7 +7355,9 @@ function detectGoalCompletionSignals(goal, preActionSnapshot, postActionSnapshot
 // Used as a gate before auto-continuation to prevent wasting phases.
 function phaseContainsCompletionEvidence(stepLog, goal) {
   if (!stepLog || stepLog.length === 0) return false;
-  const goalLower = (goal || '').toLowerCase();
+  if (ExploreCompletionUtils?.isFlightSearchGoal?.(goal)) {
+    return !!ExploreCompletionUtils.phaseHasFlightCompletionEvidence(stepLog, goal);
+  }
 
   const chatObservationFound = stepLog.some((entry, index) => {
     if (!entry?.observation || entry?.result?.success === false) return false;
@@ -4201,7 +7373,7 @@ function phaseContainsCompletionEvidence(stepLog, goal) {
   // Check observations for success language
   const successKeywords = [
     'successfully', 'created', 'scheduled', 'confirmed', 'saved', 'sent',
-    'completed', 'done', 'finished', 'meeting is ready', 'meeting link',
+    'completed', 'finished', 'meeting is ready', 'meeting link',
     'has been', 'was created', 'submitted', 'published', 'posted',
   ];
 
@@ -4242,6 +7414,61 @@ function phaseContainsCompletionEvidence(stepLog, goal) {
 const MAX_PHASES = 3;         // Max 3 phases × 30 steps = 90 steps total
 const PHASE_TIMEOUT_MS = 480000; // 8 minutes per phase (accounts for slow connections + observe→plan call)
 
+async function clickSemanticTargetWithFreshSnapshot(tabId, token, snapshot, resolveTarget, description) {
+  let workingSnapshot = snapshot || await takePageSnapshot(tabId);
+  let target = resolveTarget(workingSnapshot);
+  if (!target?.sid) {
+    return {
+      success: false,
+      snapshot: workingSnapshot,
+      error: 'Target element not found in the current snapshot.',
+    };
+  }
+
+  const buildAction = () => ({
+    type: 'click_element',
+    target: target.sid,
+    description,
+  });
+
+  const groundingCheck = await validatePreActionGrounding(tabId, buildAction(), workingSnapshot);
+  if (groundingCheck?.stale) {
+    workingSnapshot = groundingCheck.freshSnapshot || workingSnapshot;
+    target = resolveTarget(workingSnapshot);
+    if (!target?.sid) {
+      return {
+        success: false,
+        snapshot: workingSnapshot,
+        error: 'Target element disappeared before the click could run.',
+      };
+    }
+  }
+
+  let clickResult = await executeExploreAction(tabId, buildAction(), token, {
+    snapshot: workingSnapshot,
+  });
+  if (!clickResult?.success && clickResult?.staleTarget) {
+    workingSnapshot = await takePageSnapshot(tabId);
+    target = resolveTarget(workingSnapshot);
+    if (!target?.sid) {
+      return {
+        success: false,
+        snapshot: workingSnapshot,
+        error: 'Target element stayed stale after refreshing the page snapshot.',
+      };
+    }
+    clickResult = await executeExploreAction(tabId, buildAction(), token, {
+      snapshot: workingSnapshot,
+    });
+  }
+
+  return {
+    ...clickResult,
+    snapshot: workingSnapshot,
+    target,
+  };
+}
+
 /**
  * Modal dismissal subroutine — tries Escape → close button → overlay click.
  * Extracted so it can be called from both the 2x and 3x repeat handlers.
@@ -4253,7 +7480,7 @@ async function tryDismissModal(snapshot, tabId, token) {
 
   // Strategy 1: Press Escape
   try {
-    await executeExploreAction(tabId, {
+    await executeExploreActionCore(tabId, {
       type: 'press_key', value: 'Escape',
       description: 'Pressing Escape to dismiss modal',
     }, token);
@@ -4281,18 +7508,29 @@ async function tryDismissModal(snapshot, tabId, token) {
       iconMeaning.includes('close') || iconMeaning.includes('dismiss')
     );
   };
+  const resolveCloseButton = (nextSnapshot) => {
+    const nextElements = nextSnapshot?.semanticElements || [];
+    return nextElements.find(el => el.inModal && isCloseButton(el))
+      || nextElements.find(el => isCloseButton(el))
+      || null;
+  };
 
   // Prefer inModal buttons, but fall back to ANY close button on the page
-  const closeBtn = elements.find(el => el.inModal && isCloseButton(el))
-    || elements.find(el => isCloseButton(el));
+  const closeBtn = resolveCloseButton(snapshot);
 
   if (closeBtn) {
     try {
       console.log(`[Explore] Modal dismiss: clicking close button ${closeBtn.sid} ("${closeBtn.text}")`);
-      await executeExploreAction(tabId, {
-        type: 'click_element', target: closeBtn.sid,
-        description: `Clicking modal close button: "${closeBtn.text}"`,
-      }, token);
+      const clickResult = await clickSemanticTargetWithFreshSnapshot(
+        tabId,
+        token,
+        snapshot,
+        resolveCloseButton,
+        `Clicking modal close button: "${closeBtn.text || 'Close'}"`
+      );
+      if (!clickResult?.success) {
+        throw new Error(clickResult?.error || 'Close button click failed.');
+      }
       await new Promise(r => setTimeout(r, 600));
       const postClick = await takePageSnapshot(tabId);
       if (!postClick.hasOpenModal) {
@@ -4804,13 +8042,61 @@ function normalizeGoogleMeetMeetingMode(value = '') {
   const normalized = normalizeChainUiText(value);
   if (!normalized) return '';
 
-  if (/\b(instant|immediately|right now|right away|start now|now|asap)\b/i.test(normalized)) {
-    return 'instant';
+  const instantPatterns = [
+    /\binstant\b/i,
+    /\binstantly\b/i,
+    /\bimmediately\b/i,
+    /\bright now\b/i,
+    /\bright away\b/i,
+    /\bstart now\b/i,
+    /\basap\b/i,
+    /\bnow\b/i,
+  ];
+  const laterPatterns = [
+    /\bfor later\b/i,
+    /\blater\b/i,
+    /\bschedule in google calendar\b/i,
+    /\bgoogle calendar\b/i,
+    /\bcalendar\b/i,
+  ];
+
+  const lastPatternIndex = (text, patterns) => {
+    let best = -1;
+    for (const pattern of patterns) {
+      const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
+      const regex = new RegExp(pattern.source, flags);
+      for (const match of text.matchAll(regex)) {
+        best = Math.max(best, match.index ?? -1);
+      }
+    }
+    return best;
+  };
+
+  const hasInstant = instantPatterns.some(pattern => pattern.test(normalized));
+  const hasLater = laterPatterns.some(pattern => pattern.test(normalized));
+
+  if (hasInstant && hasLater) {
+    if (
+      /\b(?:instant|instantly|immediately|right now|right away|start now|asap|now)\b[\s\S]{0,60}\b(?:instead of|rather than)\b[\s\S]{0,40}\b(?:for later|later|google calendar|calendar)\b/i.test(normalized) ||
+      /\b(?:not|don't|do not)\b[\s\S]{0,30}\b(?:for later|later|google calendar|calendar)\b[\s\S]{0,80}\b(?:instant|instantly|immediately|right now|right away|start now|asap|now)\b/i.test(normalized)
+    ) {
+      return 'instant';
+    }
+
+    if (
+      /\b(?:for later|later|google calendar|calendar)\b[\s\S]{0,60}\b(?:instead of|rather than)\b[\s\S]{0,40}\b(?:instant|instantly|immediately|right now|right away|start now|asap|now)\b/i.test(normalized) ||
+      /\b(?:not|don't|do not)\b[\s\S]{0,30}\b(?:instant|instantly|immediately|right now|right away|start now|asap|now)\b[\s\S]{0,80}\b(?:for later|later|google calendar|calendar)\b/i.test(normalized)
+    ) {
+      return 'later';
+    }
+
+    return lastPatternIndex(normalized, instantPatterns) >= lastPatternIndex(normalized, laterPatterns)
+      ? 'instant'
+      : 'later';
   }
 
-  if (/\b(for later|later|schedule in google calendar|google calendar|calendar)\b/i.test(normalized)) {
-    return 'later';
-  }
+  if (hasInstant) return 'instant';
+  if (hasLater) return 'later';
 
   return '';
 }
@@ -4828,8 +8114,12 @@ function getChainSemanticElementSearchText(element) {
 
 function findChainSemanticElementByPatterns(snapshot, patterns = [], {
   preferredTypes = ['button', 'menuitem', 'link'],
+  disallowedPatterns = [],
 } = {}) {
   const normalizedPatterns = (patterns || [])
+    .map(pattern => normalizeChainUiText(pattern))
+    .filter(Boolean);
+  const normalizedDisallowedPatterns = (disallowedPatterns || [])
     .map(pattern => normalizeChainUiText(pattern))
     .filter(Boolean);
   if (normalizedPatterns.length === 0) return null;
@@ -4840,22 +8130,42 @@ function findChainSemanticElementByPatterns(snapshot, patterns = [], {
       if (!haystack) return null;
 
       let score = 0;
+      let strongestPatternLength = 0;
+      let exactMatch = false;
       for (const pattern of normalizedPatterns) {
-        if (haystack === pattern) score = Math.max(score, 5);
-        else if (haystack.startsWith(pattern)) score = Math.max(score, 4);
-        else if (haystack.includes(pattern)) score = Math.max(score, 3);
+        if (haystack === pattern) {
+          score = Math.max(score, 5.5);
+          exactMatch = true;
+          strongestPatternLength = Math.max(strongestPatternLength, pattern.length);
+        } else if (haystack.startsWith(pattern)) {
+          score = Math.max(score, 4);
+          strongestPatternLength = Math.max(strongestPatternLength, pattern.length);
+        } else if (haystack.includes(pattern)) {
+          score = Math.max(score, 3);
+          strongestPatternLength = Math.max(strongestPatternLength, pattern.length);
+        }
       }
       if (score === 0) return null;
+
+      if (normalizedDisallowedPatterns.some(pattern => haystack.includes(pattern))) {
+        score -= exactMatch ? 1 : 4;
+      }
+
+      if (strongestPatternLength > 0 && haystack.length > strongestPatternLength) {
+        score -= Math.min((haystack.length - strongestPatternLength) / 80, 2);
+      }
 
       const type = String(element?.type || '').toLowerCase();
       if (preferredTypes.includes(type)) score += 1.5;
       if (element?.inModal) score += 1;
       if (/top|middle/.test(String(element?.pos || '').toLowerCase())) score += 0.2;
 
-      return { element, score };
+      if (score <= 0) return null;
+
+      return { element, score, haystackLength: haystack.length };
     })
     .filter(Boolean)
-    .sort((a, b) => b.score - a.score);
+    .sort((a, b) => (b.score - a.score) || (a.haystackLength - b.haystackLength));
 
   return candidates[0]?.element || null;
 }
@@ -4889,6 +8199,124 @@ async function waitForChainMeetingLinkCapture(tabId, { attempts = 6, pauseMs = 9
   };
 }
 
+async function getSemanticTargetClickPoint(tabId, sid) {
+  if (!toPositiveTabId(tabId) || !sid) return null;
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (targetSid) => {
+        const all = Array.from(document.querySelectorAll('[data-enh-sid]'));
+        const el = all.find((candidate) => candidate.getAttribute('data-enh-sid') === targetSid) || null;
+        if (!el) return null;
+        try {
+          el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+          el.focus?.({ preventScroll: true });
+        } catch {}
+        const rect = el.getBoundingClientRect();
+        if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+        return {
+          x: Math.round(rect.left + (rect.width / 2)),
+          y: Math.round(rect.top + (rect.height / 2)),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          text: String(el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().slice(0, 160),
+        };
+      },
+      args: [sid],
+    });
+    return results?.[0]?.result || null;
+  } catch (err) {
+    console.warn('[BG] Could not resolve semantic target click point:', err.message);
+    return null;
+  }
+}
+
+async function dispatchTrustedClickAtPoint(tabId, point) {
+  if (!toPositiveTabId(tabId) || !point?.x || !point?.y) {
+    return { success: false, error: 'Missing trusted click coordinates.' };
+  }
+
+  const target = { tabId };
+  try {
+    await chrome.debugger.attach(target, '1.3');
+    await chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: point.x,
+      y: point.y,
+      button: 'none',
+    });
+    await chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: point.x,
+      y: point.y,
+      button: 'left',
+      clickCount: 1,
+    });
+    await chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: point.x,
+      y: point.y,
+      button: 'left',
+      clickCount: 1,
+    });
+    return { success: true };
+  } catch (err) {
+    console.warn('[BG] Trusted CDP click failed:', err.message);
+    return { success: false, error: err.message };
+  } finally {
+    try { await chrome.debugger.detach(target); } catch {}
+  }
+}
+
+async function trustedClickSemanticTarget(tabId, sid) {
+  const point = await getSemanticTargetClickPoint(tabId, sid);
+  if (!point) {
+    return {
+      success: false,
+      error: 'Could not compute a click point for the semantic target.',
+    };
+  }
+
+  const clickResult = await dispatchTrustedClickAtPoint(tabId, point);
+  return {
+    ...clickResult,
+    point,
+  };
+}
+
+async function waitForMeetMenuSurface(tabId, { attempts = 4, pauseMs = 600 } = {}) {
+  let lastSnapshot = null;
+
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (attempt > 0) {
+      try { await waitForDomStable(tabId, 1200, 250); } catch {}
+      await new Promise((resolve) => setTimeout(resolve, pauseMs));
+    }
+
+    lastSnapshot = await takePageSnapshot(tabId);
+    const instantOption = findChainSemanticElementByPatterns(lastSnapshot, ['start an instant meeting', 'instant meeting'], {
+      preferredTypes: ['menuitem', 'button', 'link'],
+      disallowedPatterns: ['create a meeting for later', 'meeting for later'],
+    });
+    const laterOption = findChainSemanticElementByPatterns(lastSnapshot, ['create a meeting for later', 'meeting for later'], {
+      preferredTypes: ['menuitem', 'button', 'link'],
+      disallowedPatterns: ['start an instant meeting', 'instant meeting'],
+    });
+
+    if (instantOption || laterOption) {
+      return {
+        success: true,
+        snapshot: lastSnapshot,
+      };
+    }
+  }
+
+  return {
+    success: false,
+    snapshot: lastSnapshot,
+  };
+}
+
 async function runDeterministicGoogleMeetMeetingCapture(tabId, token, {
   userPrompt = '',
   goal = '',
@@ -4913,40 +8341,58 @@ async function runDeterministicGoogleMeetMeetingCapture(tabId, token, {
     };
   }
 
-  const clickMatchingElement = async (snapshot, patterns, description, preferredTypes) => {
-    const target = findChainSemanticElementByPatterns(snapshot, patterns, { preferredTypes });
-    if (!target?.sid) {
-      return { success: false, error: `Could not find element for: ${patterns.join(' / ')}` };
-    }
-    return executeExploreAction(tabId, {
-      type: 'click_element',
-      target: target.sid,
-      description,
-    }, token);
+  const clickMatchingElement = async (snapshot, patterns, description, preferredTypes, disallowedPatterns = []) => {
+    return clickSemanticTargetWithFreshSnapshot(
+      tabId,
+      token,
+      snapshot,
+      (nextSnapshot) => findChainSemanticElementByPatterns(nextSnapshot, patterns, {
+        preferredTypes,
+        disallowedPatterns,
+      }),
+      description
+    );
   };
 
   const openNewMeetingMenu = async () => {
     const snapshot = await takePageSnapshot(tabId);
-    const newMeetingButton = findChainSemanticElementByPatterns(snapshot, ['new meeting'], {
-      preferredTypes: ['button', 'link'],
-    });
-    if (!newMeetingButton?.sid) {
-      return { success: false, snapshot, error: 'New meeting button not visible.' };
-    }
-
-    const clickResult = await executeExploreAction(tabId, {
-      type: 'click_element',
-      target: newMeetingButton.sid,
-      description: 'Open the Google Meet New meeting menu',
-    }, token);
+    const clickResult = await clickSemanticTargetWithFreshSnapshot(
+      tabId,
+      token,
+      snapshot,
+      (nextSnapshot) => findChainSemanticElementByPatterns(nextSnapshot, ['new meeting'], {
+        preferredTypes: ['button', 'link'],
+      }),
+      'Open the Google Meet New meeting menu'
+    );
     if (!clickResult?.success) {
-      return { success: false, snapshot, error: clickResult?.error || 'Could not open New meeting menu.' };
+      return {
+        success: false,
+        snapshot: clickResult?.snapshot || snapshot,
+        error: clickResult?.error || 'New meeting button not visible.',
+      };
     }
 
-    await new Promise(r => setTimeout(r, 500));
+    let menuSurface = await waitForMeetMenuSurface(tabId, { attempts: 5, pauseMs: 700 });
+    if (!menuSurface.success && clickResult?.target?.sid) {
+      console.log('[BG] Deterministic Meet helper: DOM click did not expose the menu, retrying with trusted CDP click');
+      const trustedClick = await trustedClickSemanticTarget(tabId, clickResult.target.sid);
+      if (trustedClick?.success) {
+        menuSurface = await waitForMeetMenuSurface(tabId, { attempts: 4, pauseMs: 700 });
+      }
+    }
+
+    if (!menuSurface.success) {
+      return {
+        success: false,
+        snapshot: menuSurface.snapshot || clickResult?.snapshot || snapshot,
+        error: 'New meeting menu did not appear after retrying the trigger.',
+      };
+    }
+
     return {
       success: true,
-      snapshot: await takePageSnapshot(tabId),
+      snapshot: menuSurface.snapshot || await takePageSnapshot(tabId),
     };
   };
 
@@ -4981,20 +8427,24 @@ async function runDeterministicGoogleMeetMeetingCapture(tabId, token, {
       {
         patterns: ['start an instant meeting', 'instant meeting'],
         description: 'Start a Google Meet instant meeting',
+        disallowedPatterns: ['create a meeting for later', 'meeting for later'],
       },
       {
         patterns: ['create a meeting for later', 'meeting for later'],
         description: 'Create a Google Meet meeting for later',
+        disallowedPatterns: ['start an instant meeting', 'instant meeting'],
       },
     ]
     : [
       {
         patterns: ['create a meeting for later', 'meeting for later'],
         description: 'Create a Google Meet meeting for later',
+        disallowedPatterns: ['start an instant meeting', 'instant meeting'],
       },
       {
         patterns: ['start an instant meeting', 'instant meeting'],
         description: 'Start a Google Meet instant meeting',
+        disallowedPatterns: ['create a meeting for later', 'meeting for later'],
       },
     ];
 
@@ -5004,7 +8454,8 @@ async function runDeterministicGoogleMeetMeetingCapture(tabId, token, {
       optionSnapshot,
       option.patterns,
       option.description,
-      ['menuitem', 'button', 'link']
+      ['menuitem', 'button', 'link'],
+      option.disallowedPatterns
     );
 
     if (!clickResult.success) {
@@ -5015,7 +8466,8 @@ async function runDeterministicGoogleMeetMeetingCapture(tabId, token, {
         optionSnapshot,
         option.patterns,
         option.description,
-        ['menuitem', 'button', 'link']
+        ['menuitem', 'button', 'link'],
+        option.disallowedPatterns
       );
     }
 
@@ -5200,6 +8652,22 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
         result: { success: startResult.success },
         observation: startResult.observation || startResult.error || '',
       });
+
+      const trackedStartTabId = ExploreTabUtils?.resolveTrackedExploreTabId
+        ? ExploreTabUtils.resolveTrackedExploreTabId(currentTabId, startResult)
+        : (startResult?.newTabId || currentTabId);
+      if (trackedStartTabId && trackedStartTabId !== currentTabId) {
+        const oldTabId = currentTabId;
+        currentTabId = trackedStartTabId;
+        console.log(`[Explore] Start action switched tracking tab to ${currentTabId} (was ${oldTabId})`);
+        try {
+          await chrome.storage.session.set({
+            explorationActive: { goal, maxSteps, tabId: currentTabId, startedAt: Date.now(), phase: currentPhase },
+          });
+        } catch (e) {
+          console.warn('[Explore] Could not update explorationActive after start-action tab switch:', e.message);
+        }
+      }
 
       await hudUpdate(currentTabId, 'explore-0', startResult.success ? 'success' : 'error',
         startAction.description);
@@ -6229,11 +9697,25 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
               stepAttemptCount = 0;
               stepStartTime = Date.now();
             } else if ((currentStep.outputs || []).length > 0) {
+              const partialStructured = ExecutionRecovery.materializeMissingOutputs(currentStep.outputs || [], structuredData);
               const blockingGoalResult =
                 `I got stuck on step ${currentStepIndex + 1}: "${currentStep.goal}". ` +
                 `The required handoff data is still missing: ${describeRequiredHandoffOutputs(currentStep.outputs || [])}.`;
-              console.error(`[Explore] Step ${currentStepIndex + 1} STUCK - required handoff outputs missing [${missingOutputs.join(', ')}]. Stopping.`);
+              console.error(`[Explore] Step ${currentStepIndex + 1} STUCK - required handoff outputs missing [${missingOutputs.join(', ')}].`);
               cleanupLoop();
+              if (partialStructured.hasStructuredData) {
+                structuredData = partialStructured.structuredData;
+                return finishExploration({
+                  success: true,
+                  partial: true,
+                  goalResult: `${blockingGoalResult} Returning the best-effort outputs and marking the missing fields explicitly.`,
+                  stepsUsed: step,
+                  creditsUsed,
+                  stepLog,
+                  missingOutputs: partialStructured.missingOutputs,
+                  ...(isStructuredMode && structuredSteps ? { structuredData } : {}),
+                });
+              }
               return finishExploration({
                 success: false,
                 error: `Required handoff data is still missing: ${missingOutputs.join(', ')}`,
@@ -6453,7 +9935,7 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
       }
       if (consecutiveScrapeDecisions >= 3) {
         if (!isStructuredMode && phaseContainsCompletionEvidence(stepLog, goal)) {
-          console.log(`[Explore] Step ${step}: SCRAPE_LOOP resolved by visible completion evidence â€” stopping successfully.`);
+          console.log(`[Explore] Step ${step}: SCRAPE_LOOP resolved by visible completion evidence — stopping successfully.`);
           consecutiveScrapeDecisions = 0;
           decision.isGoalComplete = true;
           decision.goalResult = stepLog
@@ -6473,12 +9955,12 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
         // which prevents auto-continuation into additional phases.
         consecutiveFailures = 5;
         break;
-        }
       }
 
       // ── STALE SID GUARD: Verify target element exists in current snapshot ──
       // If the AI references a SID that's not in the current snapshot, it's using a stale ID
       // from a previous step. Force a re-scrape instead of clicking the wrong element.
+      }
       const sidTargetActions = new Set(['click_element', 'type_text', 'read_element', 'select_option', 'press_key']);
       if (decision.nextAction.target && sidTargetActions.has(decision.nextAction.type) &&
           snapshot.semanticElements?.length > 0) {
@@ -6670,12 +10152,15 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
         } catch (_) { /* non-blocking — fall through, waitForDomChange will be skipped */ }
       }
 
-      const actionResult = await executeExploreActionWithHistory(currentTabId, decision.nextAction, token, step);
+      const actionResult = await executeExploreActionWithHistory(currentTabId, decision.nextAction, token, step, { snapshot });
 
       // ── TAB SWIPE: Update currentTabId if navigate opened/switched to a different tab ──
-      if (actionResult.newTabId && actionResult.newTabId !== currentTabId) {
+      const trackedActionTabId = ExploreTabUtils?.resolveTrackedExploreTabId
+        ? ExploreTabUtils.resolveTrackedExploreTabId(currentTabId, actionResult)
+        : (actionResult?.newTabId || currentTabId);
+      if (trackedActionTabId && trackedActionTabId !== currentTabId) {
         const oldTabId = currentTabId;
-        currentTabId = actionResult.newTabId;
+        currentTabId = trackedActionTabId;
         console.log(`[Explore] Tab Swipe: exploration now tracking tab ${currentTabId} (was ${oldTabId})`);
 
         // Update webNavigation listeners to watch the new tab
@@ -6772,6 +10257,8 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
         reasoning: decision.reasoning,
         result: {
           success: actionResult.success,
+          executionPath: actionResult.executionPath || null,
+          actionType: actionResult?.actionEnvelope?.actionType || null,
           ...(actionResult.success ? {} : {
             failureReason: actionResult.blocked ? 'SECURITY_BLOCK'
               : actionResult.authGate ? 'AUTH_GATE'
@@ -7157,9 +10644,30 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
         allowCompatibilityFallback: true,
       });
       if ((pendingStructuredStep.outputs || []).length > 0 && missingOutputs.length > 0) {
+        const partialStructured = ExecutionRecovery.materializeMissingOutputs(
+          pendingStructuredStep.outputs || [],
+          structuredData
+        );
         const blockingGoalResult =
           `I got stuck on step ${currentStepIndex + 1}: "${pendingStructuredStep.goal}". ` +
           `The required handoff data is still missing: ${describeRequiredHandoffOutputs(pendingStructuredStep.outputs || [])}.`;
+
+        if (partialStructured.hasStructuredData) {
+          structuredData = partialStructured.structuredData;
+          await updateExplorationProgress(maxSteps, maxSteps, 'Best-effort partial handoff captured', 'partial');
+
+          return finishExploration({
+            success: true,
+            goalResult: `${blockingGoalResult} Returning the captured outputs and marking the missing fields explicitly.`,
+            stepsUsed: totalStepsAcrossPhases + stepLog.length,
+            creditsUsed,
+            stepLog,
+            partial: true,
+            phasesUsed: currentPhase,
+            missingOutputs: partialStructured.missingOutputs,
+            ...(isStructuredMode && structuredSteps ? { structuredData } : {}),
+          });
+        }
 
         await updateExplorationProgress(maxSteps, maxSteps, 'Blocked waiting for required handoff data', 'error');
 
@@ -7235,9 +10743,286 @@ async function runExplorationLoop(explorePlan, tabId, token, resumeState = null,
   }
 }
 
+async function resolveStageActionDomStep(tabId, actionToResolve) {
+  if (!actionToResolve) return null;
+  const resolveResult = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: (action) => {
+      if (!action) return null;
+      const semanticId = action.semanticId || null;
+      const selectorCandidate = action.selector || null;
+      let el = null;
+
+      if (semanticId) {
+        el = document.querySelector(`[data-enh-sid="${semanticId}"]`);
+      }
+      if (!el && selectorCandidate) {
+        try {
+          el = document.querySelector(selectorCandidate);
+        } catch {}
+      }
+      if (!el) return null;
+
+      let selector;
+      if (el.id) {
+        selector = `#${el.id}`;
+      } else if (el.name) {
+        selector = `[name="${el.name}"]`;
+      } else if (semanticId) {
+        selector = `[data-enh-sid="${semanticId}"]`;
+      } else {
+        selector = selectorCandidate;
+      }
+
+      return {
+        action: action.action,
+        selector,
+        semanticId,
+        tagName: el.tagName ? el.tagName.toLowerCase() : null,
+        inputType: (el.getAttribute('type') || '').toLowerCase(),
+        role: (el.getAttribute('role') || '').toLowerCase(),
+        value: action.value || undefined,
+        description: action.rationale || action.description || `${action.action} on ${semanticId || selector || 'element'}`,
+      };
+    },
+    args: [actionToResolve],
+  }).catch(() => null);
+
+  return resolveResult?.[0]?.result || null;
+}
+
+function buildStageActionSemanticQueries(action = {}, semanticMap = {}) {
+  const sourceElement = Array.isArray(semanticMap?.elements)
+    ? semanticMap.elements.find((element) => element?.sid === action?.semanticId) || null
+    : null;
+  const queries = [];
+
+  if (action?.rationale) {
+    queries.push(...buildIntentQueries(action.rationale));
+  }
+  if (action?.description) {
+    queries.push(...buildIntentQueries(action.description));
+  }
+  if (sourceElement) {
+    queries.push(
+      sourceElement?.text,
+      sourceElement?.attrs?.placeholder,
+      sourceElement?.attrs?.name,
+      sourceElement?.attrs?.['aria-label'],
+      sourceElement?.context
+    );
+  }
+
+  return dedupeRecoveryQueries(queries);
+}
+
+function normalizeStageActionIdentity(value) {
+  return String(value || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function scoreStageActionSemanticCandidate(sourceElement = {}, candidate = {}) {
+  if (!candidate?.isEditable) return Number.NEGATIVE_INFINITY;
+
+  const sourceName = normalizeStageActionIdentity(sourceElement?.attrs?.name);
+  const sourceLabel = normalizeStageActionIdentity(sourceElement?.attrs?.['aria-label']);
+  const sourcePlaceholder = normalizeStageActionIdentity(sourceElement?.attrs?.placeholder);
+  const sourceText = normalizeStageActionIdentity(sourceElement?.text);
+  const sourceTag = normalizeStageActionIdentity(sourceElement?.tag || sourceElement?.type);
+  const sourceType = normalizeStageActionIdentity(sourceElement?.attrs?.type);
+
+  const candidateName = normalizeStageActionIdentity(candidate?.attrs?.name);
+  const candidateLabel = normalizeStageActionIdentity(candidate?.aria?.label || candidate?.attrs?.ariaLabel);
+  const candidatePlaceholder = normalizeStageActionIdentity(candidate?.attrs?.placeholder);
+  const candidateText = normalizeStageActionIdentity(candidate?.text);
+  const candidateTag = normalizeStageActionIdentity(candidate?.tag || candidate?.type);
+  const candidateType = normalizeStageActionIdentity(candidate?.attrs?.type);
+
+  let score = 0;
+  let identityAnchors = 0;
+
+  if (sourceName && candidateName) {
+    if (sourceName === candidateName) {
+      score += 90;
+      identityAnchors += 1;
+    } else if (sourceName.includes(candidateName) || candidateName.includes(sourceName)) {
+      score += 45;
+      identityAnchors += 1;
+    }
+  }
+
+  if (sourceLabel && candidateLabel) {
+    if (sourceLabel === candidateLabel) {
+      score += 90;
+      identityAnchors += 1;
+    } else if (sourceLabel.includes(candidateLabel) || candidateLabel.includes(sourceLabel)) {
+      score += 45;
+      identityAnchors += 1;
+    }
+  }
+
+  if (sourcePlaceholder && candidatePlaceholder) {
+    if (sourcePlaceholder === candidatePlaceholder) {
+      score += 70;
+      identityAnchors += 1;
+    } else if (sourcePlaceholder.includes(candidatePlaceholder) || candidatePlaceholder.includes(sourcePlaceholder)) {
+      score += 35;
+      identityAnchors += 1;
+    }
+  }
+
+  if (sourceText && candidateText) {
+    if (sourceText === candidateText) {
+      score += 40;
+      identityAnchors += 1;
+    } else if (sourceText.includes(candidateText) || candidateText.includes(sourceText)) {
+      score += 20;
+    }
+  }
+
+  if (sourceTag && candidateTag) {
+    score += sourceTag === candidateTag ? 20 : -10;
+  }
+
+  if (sourceType && candidateType) {
+    score += sourceType === candidateType ? 20 : -15;
+  }
+
+  if (identityAnchors === 0) {
+    return Number.NEGATIVE_INFINITY;
+  }
+
+  return score;
+}
+
+function resolveStageActionSemanticTarget(action = {}, semanticMap = {}, seedSnapshot = null) {
+  if (!action?.semanticId || !seedSnapshot) return null;
+  const sourceElement = Array.isArray(semanticMap?.elements)
+    ? semanticMap.elements.find((element) => element?.sid === action?.semanticId) || null
+    : null;
+  const snapshotElements = Array.isArray(seedSnapshot?.semanticElements) ? seedSnapshot.semanticElements : [];
+
+  if (sourceElement && snapshotElements.length > 0) {
+    const rankedCandidates = snapshotElements
+      .map((candidate) => ({
+        candidate,
+        score: scoreStageActionSemanticCandidate(sourceElement, candidate),
+      }))
+      .filter((entry) => Number.isFinite(entry.score))
+      .sort((a, b) => b.score - a.score);
+
+    const best = rankedCandidates[0] || null;
+    const second = rankedCandidates[1] || null;
+    if (best && best.score >= 70 && (!second || best.score - second.score >= 10)) {
+      return best.candidate?.sid || null;
+    }
+  }
+
+  const queries = buildStageActionSemanticQueries(action, semanticMap);
+  const localMatch = findSemanticRecoveryTargetInSnapshot(seedSnapshot, queries, 'fill_field');
+  return localMatch?.action?.target || null;
+}
+
+function isSemanticNativeStageFillPlan(semanticTargetId, fallbackStep, seedSnapshot) {
+  if (!semanticTargetId || !fallbackStep || !seedSnapshot) return false;
+
+  const target = Array.isArray(seedSnapshot?.semanticElements)
+    ? seedSnapshot.semanticElements.find((element) => element?.sid === semanticTargetId) || null
+    : null;
+  if (!target) return false;
+
+  const tagName = String(fallbackStep?.tagName || target?.tag || target?.type || '').toLowerCase();
+  const inputType = String(fallbackStep?.inputType || target?.attrs?.type || '').toLowerCase();
+  const role = String(fallbackStep?.role || target?.aria?.role || target?.attrs?.role || '').toLowerCase();
+
+  if (tagName === 'select') return false;
+  if (inputType === 'checkbox' || inputType === 'radio') return false;
+  if (role === 'checkbox' || role === 'radio' || role === 'combobox') return false;
+
+  return tagName === 'input' || tagName === 'textarea' || role === 'textbox';
+}
+
+async function executeStageActionDomStep(tabId, step) {
+  if (!step) {
+    return { success: false, error: 'No DOM step was provided.', executionPath: 'legacy_selector_fallback' };
+  }
+
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    files: ['content_actions.js'],
+  });
+
+  const result = await chrome.tabs.sendMessage(tabId, {
+    type: 'execute_dom_action',
+    step,
+  }).catch(() => null);
+
+  const safeResult = (result && typeof result === 'object')
+    ? result
+    : { success: false, error: 'No response from content script' };
+
+  return {
+    ...safeResult,
+    executionPath: safeResult.executionPath || 'legacy_selector_fallback',
+    legacySelectorStep: step,
+  };
+}
+
+async function executeStageSemanticFillAction(tabId, semanticTargetId, action, token, seedSnapshot, goalHint, fallbackStep = null) {
+  if (!semanticTargetId || !seedSnapshot) {
+    return { success: false, error: 'Semantic fill execution requires a semanticId and seed snapshot.' };
+  }
+
+  const semanticRuntimeAction = {
+    type: 'fill_field',
+    target: semanticTargetId,
+    value: action.value || '',
+    description: action.rationale || action.description || `Fill ${semanticTargetId}`,
+  };
+
+  const semanticResult = await executeWithRecovery(semanticRuntimeAction, {
+    tabId,
+    token,
+    snapshot: seedSnapshot,
+    recoverySeedSnapshot: seedSnapshot,
+    goal: goalHint || semanticRuntimeAction.description,
+    targetLabel: action.rationale || action.description || null,
+    fallbackQuery: action.rationale || action.description || null,
+    maxRetries: 4,
+  });
+
+  if (semanticResult?.success) {
+    return {
+      ...semanticResult,
+      semanticRefNative: true,
+      fallbackUsed: null,
+    };
+  }
+
+  if (!fallbackStep) {
+    return {
+      ...semanticResult,
+      semanticRefNative: false,
+      fallbackUsed: null,
+      semanticNativeFailure: semanticResult,
+    };
+  }
+
+  const fallbackResult = await executeStageActionDomStep(tabId, fallbackStep);
+  return {
+    ...fallbackResult,
+    semanticRefNative: false,
+    fallbackUsed: 'legacy_selector_helper',
+    semanticNativeFailure: semanticResult,
+  };
+}
+
 // --- Ghost-Driver: stageAction (AI-driven form filling) ---
 
 async function stageAction(tabId, userGoal, category, token) {
+  const normalizedGoal = normalizeSemanticFillGoal(userGoal);
   // Show HUD with progress steps
   await hudShow(tabId, 'Ghost-Driver', [
     { id: 'scan', label: 'Scanning page elements' },
@@ -7277,6 +11062,7 @@ async function stageAction(tabId, userGoal, category, token) {
     };
   }
   await hudUpdate(tabId, 'scan', 'success', `${semanticMap.elements.length} elements found`);
+  const semanticSeedSnapshot = await takePageSnapshot(tabId).catch(() => null);
 
   // Step 2: Send to parse-intent in fill_form mode
   await hudUpdate(tabId, 'analyze', 'processing');
@@ -7305,7 +11091,7 @@ async function stageAction(tabId, userGoal, category, token) {
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
     body: JSON.stringify({
       semanticMap,
-      userGoal,
+      userGoal: normalizedGoal,
       pageUrl: semanticMap.pageUrl,
       category: category || 'forms',
       mode: 'fill_form',
@@ -7335,58 +11121,69 @@ async function stageAction(tabId, userGoal, category, token) {
     await hudTrust(tabId, trustBadge, parsed.trustScore, parsed.siteName);
   }
 
-  // Step 3: Resolve semanticIds → CSS selectors via data-enh-sid attributes
+  // Step 3: Resolve selector hints for reporting/fallback and identify semantic-native fill candidates
   await hudUpdate(tabId, 'resolve', 'processing');
-  const resolveResult = await chrome.scripting.executeScript({
-    target: { tabId },
-    func: (actionsToResolve) => {
-      return actionsToResolve.map(action => {
-        const el = document.querySelector(`[data-enh-sid="${action.semanticId}"]`);
-        if (!el) return null;
-
-        let selector;
-        if (el.id) {
-          selector = `#${el.id}`;
-        } else if (el.name) {
-          selector = `[name="${el.name}"]`;
-        } else {
-          selector = `[data-enh-sid="${action.semanticId}"]`;
-        }
-
-        return {
-          action: action.action,
-          selector,
-          value: action.value || undefined,
-          description: action.rationale || `${action.action} on ${action.semanticId}`,
-        };
-      }).filter(Boolean);
-    },
-    args: [actions],
-  });
-
-  const resolvedActions = resolveResult?.[0]?.result;
-  if (!resolvedActions || resolvedActions.length === 0) {
+  const actionPlans = [];
+  for (const action of actions) {
+    const fallbackStep = await resolveStageActionDomStep(tabId, action);
+    const semanticTargetId = resolveStageActionSemanticTarget(action, semanticMap, semanticSeedSnapshot);
+    actionPlans.push({
+      action,
+      fallbackStep,
+      semanticTargetId,
+      useSemanticNative: isSemanticNativeStageFillPlan(semanticTargetId, fallbackStep, semanticSeedSnapshot),
+    });
+  }
+  const locatedActionCount = actionPlans.filter((plan) => plan.useSemanticNative || plan.fallbackStep).length;
+  if (locatedActionCount === 0) {
     await hudUpdate(tabId, 'resolve', 'error', 'Fields not found on page');
     return { success: false, error: 'Could not locate form fields on page.' };
   }
-  await hudUpdate(tabId, 'resolve', 'success', `${resolvedActions.length} field${resolvedActions.length > 1 ? 's' : ''} located`);
+  await hudUpdate(tabId, 'resolve', 'success', `${locatedActionCount} field${locatedActionCount > 1 ? 's' : ''} located`);
 
-  // Step 4: Inject content_actions.js and execute each resolved action
+  // Step 4: Execute semantic-native text fills first, fallback to legacy selector helpers only if needed.
   await hudUpdate(tabId, 'execute', 'processing');
-  await chrome.scripting.executeScript({
-    target: { tabId },
-    files: ['content_actions.js'],
-  });
-
   const results = [];
-  for (const action of resolvedActions) {
-    const result = await chrome.tabs.sendMessage(tabId, {
-      type: 'execute_dom_action',
-      step: action,
-    }).catch(() => null);
-    const safeResult = (result && typeof result === 'object') ? result : { success: false, error: 'No response from content script' };
+  const fillReadbackTargets = [];
+  for (const plan of actionPlans) {
+    const { action, fallbackStep, semanticTargetId, useSemanticNative } = plan;
+    let result = null;
+
+    if (useSemanticNative) {
+      result = await executeStageSemanticFillAction(
+        tabId,
+        semanticTargetId,
+        action,
+        token,
+        semanticSeedSnapshot,
+        normalizedGoal,
+        fallbackStep
+      );
+      fillReadbackTargets.push({
+        intended: action.value || '',
+        semanticId: null,
+        selector: fallbackStep?.selector || result?.legacySelectorStep?.selector || null,
+      });
+    } else {
+      result = fallbackStep
+        ? await executeStageActionDomStep(tabId, fallbackStep)
+        : { success: false, error: 'Could not resolve legacy DOM action.', executionPath: 'legacy_selector_fallback' };
+      if (action?.action === 'fill_field') {
+        fillReadbackTargets.push({
+          intended: action.value || '',
+          semanticId: null,
+          selector: fallbackStep?.selector || null,
+        });
+      }
+    }
+
+    const safeResult = (result && typeof result === 'object')
+      ? result
+      : { success: false, error: 'No response from content script' };
     results.push(safeResult);
-    if (!safeResult.success) break;
+    if (!safeResult.success) {
+      break;
+    }
   }
 
   const allSuccess = results.every(r => r.success);
@@ -7404,15 +11201,28 @@ async function stageAction(tabId, userGoal, category, token) {
 
   // Step 5: Read-back verification — compare actual DOM values against intended
   // Builds a per-field report so callers know exactly what landed vs what was asked.
-  const fillActions = resolvedActions.filter(a => a.action === 'fill_field');
+  const fillActions = fillReadbackTargets.filter((entry) => entry.selector || entry.semanticId);
   let fillReport = [];
   if (fillActions.length > 0) {
     const readBack = await chrome.scripting.executeScript({
       target: { tabId },
       func: (fillSteps) => {
         return fillSteps.map(step => {
-          const el = document.querySelector(step.selector);
-          if (!el) return { selector: step.selector, intended: step.value || '', actual: null, matched: false };
+          const targetSelector = step.selector || (
+            step.semanticId
+              ? `[data-enh-sid="${step.semanticId}"]`
+              : null
+          );
+          const el = targetSelector ? document.querySelector(targetSelector) : null;
+          if (!el) {
+            return {
+              semanticId: step.semanticId || null,
+              selector: step.selector || null,
+              intended: step.intended || '',
+              actual: null,
+              matched: false,
+            };
+          }
           let actual;
           if (el.isContentEditable) {
             actual = (el.innerText || el.textContent || '').trim();
@@ -7421,8 +11231,14 @@ async function stageAction(tabId, userGoal, category, token) {
           } else {
             actual = (el.value || '').trim();
           }
-          const intended = (step.value || '').trim();
-          return { selector: step.selector, intended, actual, matched: actual === intended };
+          const intended = (step.intended || '').trim();
+          return {
+            semanticId: step.semanticId || null,
+            selector: step.selector || null,
+            intended,
+            actual,
+            matched: actual === intended,
+          };
         });
       },
       args: [fillActions],
@@ -7435,9 +11251,28 @@ async function stageAction(tabId, userGoal, category, token) {
     results,
     actionsPlanned: actions.length,
     actionsExecuted: results.length,
+    semanticRefNativeActionsPlanned: actionPlans.filter((plan) => plan.useSemanticNative).length,
+    semanticRefNativeActionsExecuted: results.filter((entry) => entry?.semanticRefNative).length,
     fillReport,
+    snapshotEpochBefore: semanticSeedSnapshot?.snapshotEpoch || null,
     pageStateAfter,
   };
+}
+
+function normalizeSemanticFillGoal(userGoal) {
+  if (typeof userGoal === 'string') return userGoal.trim();
+  if (userGoal == null) return '';
+  if (typeof userGoal !== 'object' || Array.isArray(userGoal)) return String(userGoal).trim();
+
+  const parts = Object.entries(userGoal)
+    .map(([label, value]) => {
+      const normalizedLabel = String(label || '').trim();
+      const normalizedValue = value == null ? '' : String(value).trim();
+      return normalizedLabel && normalizedValue ? `${normalizedLabel} = ${normalizedValue}` : '';
+    })
+    .filter(Boolean);
+
+  return parts.length ? `Fill the form with: ${parts.join('; ')}.` : '';
 }
 
 // ── Build Recipe from Centralized Session ─────────────────────
@@ -8135,6 +11970,436 @@ async function performExtensionAuthRequest(endpoint, payload, options = {}) {
   };
 }
 
+function normalizeBackgroundActionForRecovery(action = {}) {
+  const normalizedAction = normalizeActionForSbiExecution(action);
+  return {
+    ...action,
+    type: normalizedAction.type || action.type || action.action || 'unknown',
+    target: normalizedAction.target || action.target || action.semanticId || null,
+    value: normalizedAction.value != null ? normalizedAction.value : action.value,
+    description: normalizedAction.description || action.description || action.value || action.selector || action.action || 'browser action',
+  };
+}
+
+async function executeBackgroundActionCore(tabId, action, token, context = {}) {
+  const boundaryActionType = dataEntryActionType(action);
+  if (!context.insideFillCapability && ['fill_field', 'type_text', 'select_option'].includes(boundaryActionType)) {
+    return executeDataEntryHandoff(tabId, token, {
+      type: boundaryActionType,
+      target: action.target || action.semanticId || '',
+      value: action.value || '',
+      description: action.description || action.selector || action.target || 'Data entry',
+    }, {
+      ...context,
+      entryPath: 'background_action_data_entry_handoff',
+      entrySource: 'background-action',
+    });
+  }
+
+  if (!context.insideFillCapability && ['click', 'click_element'].includes(boundaryActionType)) {
+    const choiceHandoff = await executeCheckboxRadioClickHandoff(tabId, token, {
+      type: 'click_element',
+      target: action.target || action.semanticId || '',
+      value: action.value || '',
+      description: action.description || action.selector || action.target || 'Choice field',
+    }, {
+      ...context,
+      entryPath: 'background_click_choice_data_entry_handoff',
+      entrySource: 'background-click-choice',
+    });
+    if (choiceHandoff) return choiceHandoff;
+  }
+
+  const sbiResult = await executeSbiFirstActionCore(tabId, action, token, context);
+  if (sbiResult?.success) {
+    return sbiResult;
+  }
+
+  const normalizedAction = normalizeActionForSbiExecution(action);
+  const actionEnvelope = context?.actionEnvelope || buildBrowserActionEnvelope(normalizedAction, {
+    ...context,
+    tabId,
+    snapshot: context?.snapshot || null,
+  });
+  const shouldFallbackReadToSelector =
+    actionEnvelope?.actionType === 'read' &&
+    !!action?.selector &&
+    !sbiResult?.staleTarget &&
+    sbiResult?.errorType !== ExecutionRecovery.FAILURE_TYPES.STALE_ELEMENT;
+
+  if (sbiResult && !shouldFallbackReadToSelector) {
+    return sbiResult;
+  }
+
+  if (action.action === 'switch_tab' || action.type === 'switch_tab') {
+    return executeSbiSwitchTabAction(tabId, actionEnvelope, normalizedAction, context);
+  }
+
+  if (action.action === 'navigate') {
+    return executeNavigateActionCore(tabId, action.value || action.target);
+  }
+
+  if (action.action === 'semantic_fill') {
+    return executeFormFillCapability(tabId, action.value || action.description || '', token, {
+      autoAdvance: true,
+      maxPages: 6,
+      entryPath: 'background_semantic_fill_handoff',
+      fallbackToOldExplore: false,
+    });
+  }
+
+  if (action.semanticId && ['click', 'fill_field', 'read_element'].includes(action.action)) {
+    const semanticAction = action.action === 'click'
+      ? { type: 'click_element', target: action.semanticId, description: action.description }
+      : action.action === 'read_element'
+        ? { type: 'read_element', target: action.semanticId, description: action.description }
+        : {
+          type: 'type_text',
+          target: action.semanticId,
+          value: action.value || '',
+          description: action.description,
+        };
+    const semanticResult = action.action === 'fill_field'
+      ? await executeDataEntryHandoff(tabId, token, semanticAction, {
+          ...context,
+          entryPath: 'background_fill_field_data_entry_handoff',
+          entrySource: 'background-fill-field',
+        })
+      : await executeExploreActionCore(tabId, semanticAction, token, 0, context);
+    if (action.action === 'read_element' && semanticResult?.success) {
+      return {
+        ...semanticResult,
+        executionPath: 'sbi_core',
+        semanticRefNative: true,
+      };
+    }
+    return semanticResult;
+  }
+
+  if (['fill_field', 'type_text', 'select_option'].includes(dataEntryActionType(action))) {
+    return executeDataEntryHandoff(tabId, token, {
+      type: dataEntryActionType(action),
+      target: action.target || action.semanticId || '',
+      value: action.value || '',
+      description: action.description || action.selector || action.target || 'Data entry',
+    }, {
+      ...context,
+      entryPath: 'background_action_data_entry_handoff',
+      entrySource: 'background-action',
+    });
+  }
+
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['content_actions.js'],
+    });
+  } catch {
+    return { success: false, error: 'Cannot inject action script into this page.' };
+  }
+
+  const result = await chrome.tabs.sendMessage(tabId, {
+    type: 'execute_dom_action',
+    step: action,
+  });
+
+  if (result?.success) {
+    await new Promise(r => setTimeout(r, 1500));
+    const pageStateAfter = await scrapePageState(tabId);
+    const fallbackMeta = shouldFallbackReadToSelector
+      ? {
+        fallbackUsed: 'legacy_selector_helper',
+        semanticNativeFailure: sbiResult,
+        semanticRefNative: false,
+      }
+      : {};
+    return { ...result, ...fallbackMeta, pageStateAfter };
+  }
+  return result;
+}
+
+function buildSbiGmailActionResult(actionResult = {}, meta = {}) {
+  const normalizedResult = actionResult && typeof actionResult === 'object'
+    ? actionResult
+    : { success: false, error: 'Gmail action returned no result.' };
+  const beforeState = meta?.beforeState || {};
+  const afterState = meta?.afterState || {};
+  const response = {
+    ...normalizedResult,
+    executionPath: 'sbi_gmail',
+    browserStateBefore: beforeState?.browserState || null,
+    browserStateAfter: afterState?.browserState || null,
+    snapshotEpochBefore: beforeState?.snapshotEpoch || null,
+    snapshotEpochAfter: afterState?.snapshotEpoch || null,
+  };
+
+  if (meta?.transition) {
+    response.transition = meta.transition;
+  }
+  if (meta?.fallbackUsed) {
+    response.fallbackUsed = meta.fallbackUsed;
+  }
+  if (!toPositiveTabId(response?.tabId) && toPositiveTabId(meta?.tabId)) {
+    response.tabId = meta.tabId;
+  }
+  if (!normalizedResult?.success && meta?.snapshotAfter) {
+    response.snapshotAfter = meta.snapshotAfter;
+  }
+
+  return response;
+}
+
+async function executeGmailActionCore(mode, tabId, data = {}, context = {}) {
+  const sourceTabId = toPositiveTabId(tabId);
+  const beforeState = await captureTabInterfaceState(sourceTabId);
+  const token = context?.token || null;
+  let workingTabId = beforeState?.trackedTabId || sourceTabId || null;
+
+  if (mode === 'compose') {
+    let transition = null;
+    let fallbackUsed = null;
+
+    try {
+      const composeUrl = buildGmailComposeUrl(data);
+      transition = await executeSbiTransitionAction(sourceTabId, {
+        type: 'switch_tab',
+        targetTabUrl: composeUrl,
+        description: 'Switch to the Gmail compose surface',
+      }, token, {
+        ...context,
+        tabId: sourceTabId,
+        goal: context?.goal || 'Open Gmail compose and draft the prepared message',
+      });
+
+      const transitionTabId = resolveTrackedTabId(sourceTabId, transition?.result);
+      workingTabId = transitionTabId || workingTabId;
+
+      let targetTabId;
+      if (transition?.result?.success) {
+        targetTabId = await ensureGmailComposeTab(transitionTabId || sourceTabId, data);
+      } else {
+        fallbackUsed = 'ensure_gmail_compose_tab';
+        targetTabId = await ensureGmailComposeTab(sourceTabId, data);
+      }
+
+      workingTabId = toPositiveTabId(targetTabId) || workingTabId;
+      const openResult = await safeSendMessage(workingTabId, {
+        type: 'gmail_open_compose_surface',
+        data,
+      }, 'content_gmail.js', GMAIL_PING_CONFIG);
+      if (!openResult?.success) {
+        throw new Error(openResult?.error || 'Gmail compose surface did not open.');
+      }
+      const result = await executeFormFillCapability(
+        workingTabId,
+        context?.goal || 'Enter the prepared Gmail draft into the already-open compose surface.',
+        token,
+        {
+          autoAdvance: false,
+          maxPages: 1,
+          entryPath: 'gmail_compose_data_entry_handoff',
+          fallbackToOldExplore: false,
+          allowLocalRequiredRescue: false,
+          entryPayload: buildEntryPayloadFromGmailData(data, 'compose'),
+        }
+      );
+      result.dataEntryHandoff = true;
+      result.usedDedicatedFillPath = true;
+      const afterState = await captureTabInterfaceState(workingTabId);
+
+      return buildSbiGmailActionResult(
+        { ...(result || {}), tabId: workingTabId },
+        {
+          beforeState,
+          afterState,
+          transition,
+          fallbackUsed,
+          tabId: workingTabId,
+          snapshotAfter: afterState?.snapshot || null,
+        }
+      );
+    } catch (err) {
+      const afterState = await captureTabInterfaceState(workingTabId);
+      return buildSbiGmailActionResult({
+        success: false,
+        error: err?.message || 'Gmail compose failed.',
+      }, {
+        beforeState,
+        afterState,
+        transition,
+        fallbackUsed,
+        tabId: workingTabId,
+        snapshotAfter: afterState?.snapshot || null,
+      });
+    }
+  }
+
+  if (mode === 'reply') {
+    try {
+      const openResult = await safeSendMessage(sourceTabId, {
+        type: 'gmail_open_reply_surface',
+        data,
+      }, 'content_gmail.js', GMAIL_PING_CONFIG);
+      if (!openResult?.success) {
+        throw new Error(openResult?.error || 'Gmail reply surface did not open.');
+      }
+      workingTabId = resolveTrackedTabId(sourceTabId, openResult) || workingTabId;
+      const result = await executeFormFillCapability(
+        workingTabId,
+        context?.goal || 'Enter the prepared Gmail reply into the already-open reply surface.',
+        token,
+        {
+          autoAdvance: false,
+          maxPages: 1,
+          entryPath: 'gmail_reply_data_entry_handoff',
+          fallbackToOldExplore: false,
+          allowLocalRequiredRescue: false,
+          entryPayload: buildEntryPayloadFromGmailData(data, 'reply'),
+        }
+      );
+      result.dataEntryHandoff = true;
+      result.usedDedicatedFillPath = true;
+      const afterState = await captureTabInterfaceState(workingTabId);
+      return buildSbiGmailActionResult(
+        { ...(result || {}), tabId: workingTabId },
+        {
+          beforeState,
+          afterState,
+          tabId: workingTabId,
+          snapshotAfter: afterState?.snapshot || null,
+        }
+      );
+    } catch (err) {
+      const afterState = await captureTabInterfaceState(workingTabId);
+      return buildSbiGmailActionResult({
+        success: false,
+        error: err?.message || 'Gmail reply failed.',
+      }, {
+        beforeState,
+        afterState,
+        tabId: workingTabId,
+        snapshotAfter: afterState?.snapshot || null,
+      });
+    }
+  }
+
+  if (mode === 'find_and_reply') {
+    const searchQuery = String(data.searchQuery || '').trim();
+    const replyBody = data.replyBody || '';
+
+    if (!sourceTabId) {
+      return buildSbiGmailActionResult({
+        success: false,
+        error: 'No tab ID provided.',
+      }, {
+        beforeState,
+        afterState: beforeState,
+        tabId: workingTabId,
+      });
+    }
+    if (!searchQuery) {
+      return buildSbiGmailActionResult({
+        success: false,
+        error: 'No sender or search query was provided for Gmail reply search.',
+      }, {
+        beforeState,
+        afterState: beforeState,
+        tabId: workingTabId,
+      });
+    }
+
+    const searchUrl = `https://mail.google.com/mail/u/0/#search/${encodeURIComponent(searchQuery)}`;
+    let transition = null;
+
+    try {
+      transition = await executeSbiTransitionAction(sourceTabId, {
+        type: 'navigate',
+        target: searchUrl,
+        value: searchUrl,
+        description: `Open Gmail search results for ${searchQuery}`,
+      }, token, {
+        ...context,
+        tabId: sourceTabId,
+        goal: context?.goal || `Find the Gmail thread for "${searchQuery}" and open reply`,
+      });
+
+      const transitionedTabId = resolveTrackedTabId(sourceTabId, transition?.result);
+      workingTabId = transitionedTabId || workingTabId;
+
+      if (!transition?.result?.success || !workingTabId) {
+        const afterState = await captureTabInterfaceState(workingTabId);
+        return buildSbiGmailActionResult({
+          ...(transition?.result || {}),
+          success: false,
+          error: transition?.result?.error || 'Could not open the Gmail search results page.',
+        }, {
+          beforeState,
+          afterState,
+          transition,
+          tabId: workingTabId,
+          snapshotAfter: afterState?.snapshot || null,
+        });
+      }
+
+      const openResult = await safeSendMessage(workingTabId, {
+        type: 'gmail_open_first_and_reply_surface',
+        data: { searchQuery },
+      }, 'content_gmail.js', GMAIL_PING_CONFIG);
+      if (!openResult?.success) {
+        throw new Error(openResult?.error || 'Could not open the Gmail reply surface.');
+      }
+      workingTabId = resolveTrackedTabId(workingTabId, openResult) || workingTabId;
+      const result = await executeFormFillCapability(
+        workingTabId,
+        context?.goal || `Enter the prepared Gmail reply for "${searchQuery}".`,
+        token,
+        {
+          autoAdvance: false,
+          maxPages: 1,
+          entryPath: 'gmail_find_reply_data_entry_handoff',
+          fallbackToOldExplore: false,
+          allowLocalRequiredRescue: false,
+          entryPayload: buildEntryPayloadFromGmailData({ replyBody }, 'reply'),
+        }
+      );
+      result.dataEntryHandoff = true;
+      result.usedDedicatedFillPath = true;
+      const afterState = await captureTabInterfaceState(workingTabId);
+      return buildSbiGmailActionResult(
+        { ...(result || {}), tabId: workingTabId },
+        {
+          beforeState,
+          afterState,
+          transition,
+          tabId: workingTabId,
+          snapshotAfter: afterState?.snapshot || null,
+        }
+      );
+    } catch (err) {
+      const afterState = await captureTabInterfaceState(workingTabId);
+      return buildSbiGmailActionResult({
+        success: false,
+        error: err?.message || 'Could not open the email thread.',
+      }, {
+        beforeState,
+        afterState,
+        transition,
+        tabId: workingTabId,
+        snapshotAfter: afterState?.snapshot || null,
+      });
+    }
+  }
+
+  return buildSbiGmailActionResult({
+    success: false,
+    error: `Unknown Gmail execution mode: ${mode}`,
+  }, {
+    beforeState,
+    afterState: beforeState,
+    tabId: workingTabId,
+  });
+}
+
 async function handleMessage(request, sender) {
 
   // ── DELEGATE AUTOFILL RELAY ──────────────────────────────────────────────────
@@ -8726,6 +12991,9 @@ async function handleMessage(request, sender) {
   if (request.type === 'process_request' || request.type === 'process_request_skip_recipe') {
     const skipRecipeCheck = request.type === 'process_request_skip_recipe';
     const { userPrompt, tabId, url, availableTabs, conversationHistory, siteHint: providedSiteHint, threadId } = request.data;
+    // A fresh request should not inherit the previous run's explicit user-cancel flag.
+    // The generation counter below still cancels older in-flight work safely.
+    explorationAborted = false;
     // Capture generation number before any awaits. If a newer request arrives
     // while this one is awaiting (memory fetch, chain plan, etc.), the counter
     // advances and the old chain detects the mismatch and aborts.
@@ -8865,6 +13133,64 @@ async function handleMessage(request, sender) {
     // If a recipe partially replays (e.g., search done but content script died),
     // the chain system uses this to skip the already-completed sub-task.
     let recipePartialContext = null;
+    const currentDomain = (() => {
+      try {
+        return url ? new URL(url).hostname : null;
+      } catch {
+        return null;
+      }
+    })();
+    const shouldBootstrapMissionController = (() => {
+      const lower = (userPrompt || '').toLowerCase();
+      const hasDependentLanguage =
+        /\bthen\b|\band then\b|\bafter that\b|\bafterwards?\b|\bfollowed by\b|\bonce (done|finished|complete)\b|\bwhen (done|finished|complete)\b/i.test(lower) ||
+        /\bfirst\b.{1,60}\bthen\b/i.test(lower) ||
+        /\bbefore you\b.{1,60}\b(send|email|share|submit|post|reply|forward)\b/i.test(lower);
+      const hasMultipleActions = (
+        lower.match(/\b(search|find|send|email|compose|post|buy|open|check|ask|go|navigate|create|fill|submit|upload|write|order|browse|visit|schedule|book|start|launch|change|update|edit|save|copy|paste|extract|reply|forward|share|download|attach|transfer|move)\b/gi) || []
+      ).length >= 2;
+      return isMultiSitePrompt || (hasDependentLanguage && hasMultipleActions);
+    })();
+    let missionControllerBootstrap = null;
+
+    if (!skipRecipeCheck && !inlineGmailDraftRequest && shouldBootstrapMissionController) {
+      missionControllerBootstrap = await startMissionController(token, {
+        threadId: activeThreadId || null,
+        userRequest: userPrompt,
+        currentDomain,
+        pageContext: {
+          url: pageContext.url || url || null,
+          site: pageContext.site || null,
+          pageTitle: pageContext.pageTitle || pageContext.subject || null,
+          siteHint: effectiveSiteHint || null,
+        },
+        routeSource: 'extension_process_request',
+      });
+
+      if (missionControllerBootstrap?.useMissionController) {
+        console.log(`[BG] Mission controller claimed request via ${missionControllerBootstrap.executionMode}`);
+      }
+    }
+
+    if (missionControllerBootstrap?.useMissionController &&
+        missionControllerBootstrap.executionMode === 'EXPLORE' &&
+        missionControllerBootstrap.responseData) {
+      const responseData = DestinationGrounding?.normalizeDestinationRoutingResponse
+        ? DestinationGrounding.normalizeDestinationRoutingResponse({
+          prompt: userPrompt,
+          currentUrl: url,
+          response: missionControllerBootstrap.responseData,
+          siteHint: effectiveSiteHint || null,
+        })
+        : missionControllerBootstrap.responseData;
+      return {
+        success: true,
+        data: {
+          ...responseData,
+          threadId: activeThreadId || responseData.threadId || null,
+        },
+      };
+    }
 
     // ── LEARNING MODE: Auto-replay matching recipe (zero-token, silent) ──
     // If a learned recipe exists for this site + task, replay it automatically
@@ -8884,7 +13210,8 @@ async function handleMessage(request, sender) {
         siteHint: effectiveSiteHint || null,
       })
       : false;
-    if (!skipRecipeCheck &&
+    if (!missionControllerBootstrap?.useMissionController &&
+        !skipRecipeCheck &&
         !inlineGmailDraftRequest &&
         !(isMultiSitePrompt && _isMailDomain) &&
         !shouldSkipRecipeReplay) try {
@@ -9119,22 +13446,33 @@ async function handleMessage(request, sender) {
     // ── CHAIN EXECUTION: Multi-site request decomposition ──
     // If the user's request involves multiple sites (e.g., "search Amazon and email the link"),
     // ask the backend to decompose it and execute sub-tasks sequentially.
-    if (!skipRecipeCheck && !inlineGmailDraftRequest) try {
-      const chainAbort = new AbortController();
-      const chainTimeout = setTimeout(() => chainAbort.abort(), 20000); // 20s safety net
-      const chainPlanRes = await fetch(`${API_BASE}/api/agent/chain/plan`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ userRequest: userPrompt, currentDomain: url ? new URL(url).hostname : null }),
-        signal: chainAbort.signal,
-      });
-      clearTimeout(chainTimeout);
-      const chainPlan = await chainPlanRes.json();
+    const controllerChainPlan = missionControllerBootstrap?.executionMode === 'CHAIN'
+      ? missionControllerBootstrap.chainPlan
+      : null;
+    if ((!skipRecipeCheck && !inlineGmailDraftRequest) || controllerChainPlan) try {
+      let chainPlan = controllerChainPlan || null;
+      if (!chainPlan) {
+        const chainAbort = new AbortController();
+        const chainTimeout = setTimeout(() => chainAbort.abort(), 20000); // 20s safety net
+        const chainPlanRes = await fetch(`${API_BASE}/api/agent/chain/plan`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ userRequest: userPrompt, currentDomain }),
+          signal: chainAbort.signal,
+        });
+        clearTimeout(chainTimeout);
+        chainPlan = await chainPlanRes.json();
+      }
 
       // Ghost-chain guard (pre-loop): if a newer request arrived while we were
       // waiting for the chain plan, this request is stale — do not let it
       // fall through into the generic agent path.
-      if (chainPlan?.success && chainPlan?.isChain && chainPlan.subTasks?.length > 1) {
+      const hasRunnableChainPlan = Boolean(
+        chainPlan?.isChain &&
+        chainPlan.subTasks?.length > 1 &&
+        (controllerChainPlan || chainPlan?.success)
+      );
+      if (hasRunnableChainPlan) {
         if (thisRequestGeneration !== currentRequestGeneration) {
           console.log('[BG] Chain plan ignored — request was superseded before execution started');
           chrome.storage.session.remove('replayActivity').catch(() => {});
@@ -9205,6 +13543,27 @@ async function handleMessage(request, sender) {
             .filter(Boolean);
 
           return [...new Set(downstreamInputs.filter(name => declaredOutputs.includes(name)))];
+        }
+
+        function shouldForceMeetLinkCapture(subTask, resolvedInputs = {}) {
+          if (!/meet\.google\.com/i.test(subTask?.domain || '')) return false;
+
+          const intentText = `${subTask?.intent || ''} ${userPrompt || ''}`.toLowerCase();
+          const modeText = `${resolvedInputs?.meetingMode || ''} ${resolvedInputs?.meeting_mode || ''}`.toLowerCase();
+          const mentionsMeetFlow =
+            /\bgoogle meet\b|\binstant meeting\b|\bmeeting link\b|\bschedule\b|\bstart\b|\bcreate\b/.test(intentText) ||
+            /\binstant\b|\blater\b/.test(modeText);
+          if (!mentionsMeetFlow) return false;
+
+          const downstreamEmailishStep = chainPlan.subTasks.some((candidate) =>
+            Number(candidate?.order) > Number(subTask?.order) &&
+            (
+              /mail\.google\.com|outlook|yahoo/i.test(candidate?.domain || '') ||
+              /compose|email|reply|forward|send|draft/i.test(`${candidate?.category || ''} ${candidate?.intent || ''}`)
+            )
+          );
+
+          return downstreamEmailishStep || /\bmeeting link\b|\bcapture\b/.test(intentText);
         }
 
         function getMissionStepDependencies(subTask) {
@@ -9601,12 +13960,20 @@ async function handleMessage(request, sender) {
             }
 
             const requiredOutputs = getRequiredSubTaskOutputs(subTask);
-            if (/meet\.google\.com/i.test(subTask?.domain || '') && requiredOutputs.includes('meetingLink')) {
+            const effectiveRequiredOutputs = [...new Set([
+              ...requiredOutputs,
+              ...(shouldForceMeetLinkCapture(subTask, resolvedInputs) ? ['meetingLink'] : []),
+            ])];
+
+            if (/meet\.google\.com/i.test(subTask?.domain || '') && effectiveRequiredOutputs.includes('meetingLink')) {
+              if (!requiredOutputs.includes('meetingLink')) {
+                console.log(`[BG] Chain sub-task ${subTask.order}: forcing deterministic Google Meet capture because the mission still needs a meetingLink handoff`);
+              }
               const meetResult = await runDeterministicGoogleMeetMeetingCapture(currentTab.id, token, {
                 userPrompt,
                 goal: subTask?.intent || focusedPrompt,
                 meetingMode: resolvedInputs?.meetingMode || resolvedInputs?.meeting_mode || '',
-                requiredOutputs,
+                requiredOutputs: effectiveRequiredOutputs,
               });
               if (meetResult?.success) {
                 console.log(`[BG] Chain sub-task ${subTask.order}: deterministic Google Meet capture succeeded`);
@@ -9681,9 +14048,12 @@ async function handleMessage(request, sender) {
         const initialCurrentStepLabel = describeChainStep(chainPlan.subTasks[0], 'working');
         const initialNextStepLabel = chainPlan.subTasks[1] ? describeChainStep(chainPlan.subTasks[1], 'working') : 'Finishing up...';
         const initialMissionSteps = chainPlan.subTasks.map(buildMissionStepSeed);
+        const controllerMission = missionControllerBootstrap?.executionMode === 'CHAIN'
+          ? missionControllerBootstrap?.mission
+          : null;
         activeMissionEnvelope = {
           active: true,
-          missionId: null,
+          missionId: controllerMission?.id || null,
           threadId: activeThreadId || null,
           executionMode: 'CHAIN',
           status: 'RUNNING',
@@ -9703,7 +14073,7 @@ async function handleMessage(request, sender) {
           steps: initialMissionSteps,
         };
 
-        const createdMission = await ensureAgentMission(token, activeThreadId, {
+        const createdMission = controllerMission || await ensureAgentMission(token, activeThreadId, {
           title: summarizeThreadTitle(userPrompt),
           originalPrompt: userPrompt,
           status: 'RUNNING',
@@ -10295,11 +14665,32 @@ async function handleMessage(request, sender) {
               }
 
               if (missingRequiredOutputs.length > 0) {
-                stepResult = {
-                  success: false,
-                  error: `Step did not produce required handoff outputs: ${missingRequiredOutputs.join(', ')}`,
-                  executionMethodUsed: stepResult?.executionMethodUsed || subTask.executionMethod,
-                };
+                const partialCaptured = ExecutionRecovery.materializeMissingOutputs(
+                  getRequiredSubTaskOutputs(subTask),
+                  capturedStepOutput || {}
+                );
+
+                if (partialCaptured.hasStructuredData) {
+                  capturedStepOutput = partialCaptured.structuredData;
+                }
+
+                if (partialCaptured.hasStructuredData) {
+                  stepResult = {
+                    ...stepResult,
+                    success: false,
+                    partial: true,
+                    error: `Step did not produce required handoff outputs: ${missingRequiredOutputs.join(', ')}`,
+                    missingOutputs: partialCaptured.missingOutputs,
+                    structuredData: partialCaptured.structuredData,
+                    executionMethodUsed: stepResult?.executionMethodUsed || subTask.executionMethod,
+                  };
+                } else {
+                  stepResult = {
+                    success: false,
+                    error: `Step did not produce required handoff outputs: ${missingRequiredOutputs.join(', ')}`,
+                    executionMethodUsed: stepResult?.executionMethodUsed || subTask.executionMethod,
+                  };
+                }
               }
             }
           }
@@ -10613,6 +15004,8 @@ async function handleMessage(request, sender) {
       })
       : data;
 
+    data = normalizeTravelRoutingResponse(userPrompt, url, data);
+
     // ── Chat-to-memory: harvest personal info from chat messages ─────────────
     // Fire-and-forget — does not delay the AI response. The fetch() call itself
     // is synchronous in terms of initiating the request, so the URL is captured
@@ -10636,50 +15029,68 @@ async function handleMessage(request, sender) {
 
   // ── SWITCH TO EXISTING TAB ───────────────────────────────
   if (request.type === 'switch_tab') {
-    const { targetTabUrl } = request.data;
-    if (!targetTabUrl) {
-      return { success: false, errorType: 'INVALID_INPUT', error: 'No target tab URL provided.' };
+    const targetTabUrl = String(request?.data?.targetTabUrl || '').trim();
+    const targetTabId = toPositiveTabId(request?.data?.targetTabId);
+    if (!targetTabUrl && !targetTabId) {
+      return { success: false, errorType: 'INVALID_INPUT', error: 'No target tab URL or tab ID provided.' };
     }
 
-    // Find the tab by matching URL
-    let allTabs;
-    try {
-      allTabs = await chrome.tabs.query({});
-    } catch (tabErr) {
-      return { success: false, errorType: 'TAB_QUERY_FAILED', error: 'Could not query browser tabs.' };
-    }
+    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
+    const sourceTabId = toPositiveTabId(request?.data?.sourceTabId) ||
+      toPositiveTabId(request?.data?.tabId) ||
+      toPositiveTabId(sender?.tab?.id) ||
+      toPositiveTabId(activeTab?.id);
+    const normalizedAction = normalizeBackgroundActionForRecovery({
+      action: 'switch_tab',
+      targetTabId,
+      targetTabUrl,
+      description: request?.data?.description || 'Switch to another browser tab',
+    });
 
-    let match;
-    try {
-      match = allTabs.find(t => t.url && t.url.includes(targetTabUrl)) ||
-              allTabs.find(t => t.url && new URL(t.url).hostname === new URL(targetTabUrl).hostname);
-    } catch {
-      match = null; // URL parsing failed — treat as not found
-    }
-
-    if (!match) {
-      // Fallback: navigate the current active tab instead of opening a new one
-      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (activeTab) {
-        await chrome.tabs.update(activeTab.id, { url: targetTabUrl });
-        return { success: true, tabId: activeTab.id, switched: true, message: 'Navigated in current tab.' };
-      }
-      const newTab = await chrome.tabs.create({ url: targetTabUrl, active: true });
-      return { success: true, tabId: newTab.id, opened: true, message: 'Opened in new tab.' };
-    }
-
-    // Activate the existing tab
-    await chrome.tabs.update(match.id, { active: true });
-    // Bring its window to focus
-    if (match.windowId) {
-      await chrome.windows.update(match.windowId, { focused: true });
-    }
-    return { success: true, tabId: match.id, switched: true, tabTitle: match.title };
+    return executeWithRecovery(normalizedAction, {
+      tabId: sourceTabId,
+      token,
+      goal: normalizedAction.description,
+      maxRetries: 2,
+      disableModalRecovery: true,
+      executeAction: (nextAction, executionContext) => executeBackgroundActionCore(
+        executionContext.tabId || sourceTabId,
+        {
+          action: 'switch_tab',
+          targetTabId: nextAction?.targetTabId || targetTabId || null,
+          targetTabUrl: nextAction?.targetTabUrl || nextAction?.target || targetTabUrl || null,
+          description: nextAction?.description || normalizedAction.description,
+        },
+        token,
+        executionContext
+      ),
+    });
   }
 
   // ── EXECUTE SINGLE DOM ACTION ─────────────────────────────
   if (request.type === 'execute_action') {
     const { action, tabId } = request.data;
+    const normalizedAction = normalizeBackgroundActionForRecovery(action);
+
+    return executeWithRecovery(normalizedAction, {
+      tabId,
+      token,
+      goal: normalizedAction.description,
+      fallbackQuery: action.selector || action.value || null,
+      maxRetries: 4,
+      executeAction: (nextAction, executionContext) => executeBackgroundActionCore(
+        executionContext.tabId,
+        {
+          ...action,
+          semanticId: nextAction.target || action.semanticId || null,
+          target: nextAction.target || action.target || null,
+          value: nextAction.value != null ? nextAction.value : action.value,
+          description: nextAction.description || action.description,
+        },
+        token,
+        executionContext
+      ),
+    });
 
     // Navigate is handled by background.js directly (no content script)
     if (action.action === 'navigate') {
@@ -10722,9 +15133,32 @@ async function handleMessage(request, sender) {
       }
     }
 
-    // semantic_fill: Ghost-Driver AI form filling (stageAction already returns pageStateAfter)
+    // semantic_fill stays inside the dedicated Fill capability; old Ghost-Driver fallback is blocked.
     if (action.action === 'semantic_fill') {
-      return await stageAction(tabId, action.value || '', action.category || 'forms', token);
+      const directResult = await executeFormFillCapability(tabId, action.value || '', token, {
+        autoAdvance: true,
+        entryPath: 'semantic_fill_action',
+        fallbackToOldExplore: false,
+      }).catch((error) => ({
+        success: false,
+        error: error?.message || 'Direct form capability execution failed.',
+      }));
+
+      if (!directResult?.success && !directResult?.partial && directResult?.errorType !== 'NO_FORM_CONTEXT') {
+        logFormFillTelemetry({
+          event: 'legacy-fallback-blocked',
+          tabId,
+          entryPath: 'semantic_fill_action',
+          finalOutcome: directResult?.error || 'direct-fill-failed',
+          fallbackToOldExplore: false,
+        });
+      }
+
+      return {
+        ...directResult,
+        blockedLegacyFallback: true,
+        fallbackToOldExplore: false,
+      };
     }
 
     // For DOM actions, inject content_actions.js then send the step
@@ -10824,7 +15258,16 @@ async function handleMessage(request, sender) {
     currentRequestGeneration += 1;
     // Clean up storage immediately so panel recovery doesn't re-trigger
     try {
-      await chrome.storage.session.remove(['explorationActive', 'explorationResult', 'explorationProgress', 'replayActivity']);
+      await chrome.storage.session.remove([
+        'explorationActive',
+        'explorationResult',
+        'explorationProgress',
+        'replayActivity',
+        'orchestrationProgress',
+        'orchestrationResult',
+        'parallelExploreProgress',
+        'parallelExploreResult',
+      ]);
     } catch {}
     return { success: true, cancelled: true };
   }
@@ -11190,78 +15633,65 @@ async function handleMessage(request, sender) {
   // ── GMAIL COMPOSE (site-specific action) ────────────────
   if (request.type === 'gmail_compose') {
     const { tabId, data } = request.data;
-    try {
-      const targetTabId = await ensureGmailComposeTab(tabId, data);
-      const result = await safeSendMessage(targetTabId, {
-        type: 'gmail_compose',
+    return executeWithRecovery({
+      type: 'gmail_compose',
+      description: 'Open Gmail compose and draft the prepared message',
+    }, {
+      tabId,
+      token,
+      goal: 'Open Gmail compose and draft the prepared message',
+      maxRetries: 4,
+      disableModalRecovery: true,
+      executeAction: (_nextAction, executionContext) => executeGmailActionCore(
+        'compose',
+        executionContext.tabId || tabId,
         data,
-      }, 'content_gmail.js', GMAIL_PING_CONFIG);
-      return { ...(result || {}), tabId: targetTabId };
-    } catch {
-      return { success: false, error: 'Gmail could not be opened for composing right now. Please reload Gmail and try again.' };
-    }
+        executionContext
+      ),
+    });
   }
 
   // ── GMAIL REPLY (site-specific action) ──────────────────
   if (request.type === 'gmail_reply') {
     const { tabId, data } = request.data;
-    try {
-      const result = await safeSendMessage(tabId, {
-        type: 'gmail_reply',
+    return executeWithRecovery({
+      type: 'gmail_reply',
+      description: 'Open the Gmail reply box and insert the prepared response',
+    }, {
+      tabId,
+      token,
+      goal: 'Open the Gmail reply box and insert the prepared response',
+      maxRetries: 4,
+      disableModalRecovery: true,
+      executeAction: (_nextAction, executionContext) => executeGmailActionCore(
+        'reply',
+        executionContext.tabId || tabId,
         data,
-      }, 'content_gmail.js', GMAIL_PING_CONFIG);
-      return result;
-    } catch {
-      return { success: false, error: 'Gmail content script not ready. Please reload Gmail.' };
-    }
+        executionContext
+      ),
+    });
   }
 
   // ── GMAIL FIND AND REPLY (agentic: search inbox → open email → pre-fill reply) ──
   // Non-consequential: agent searches and pre-fills. User clicks Send manually.
   if (request.type === 'gmail_find_and_reply') {
     const { tabId, searchQuery, replyBody } = request.data;
-
-    if (!tabId) return { success: false, error: 'No tab ID provided.' };
-
-    // Step 1: Inject content_gmail.js if not already present, then search
-    try {
-      // Use Gmail's search to navigate to the right thread
-      // We encode the query and navigate to Gmail search
-      const searchUrl = `https://mail.google.com/mail/u/0/#search/${encodeURIComponent(searchQuery)}`;
-
-      // Navigate the tab to the Gmail search results
-      await chrome.tabs.update(tabId, { url: searchUrl });
-
-      // Wait for the search results to load
-      await waitForTabLoad(tabId, 10000);
-
-      // Extra wait for Gmail's SPA to render results
-      await new Promise(r => setTimeout(r, 2000));
-
-      // Step 2: Inject content_gmail.js and click the first result + open reply
-      const result = await chrome.tabs.sendMessage(tabId, {
-        type: 'gmail_open_first_and_reply',
-        data: { replyBody, searchQuery },
-      }).catch(() => null);
-
-      if (result?.success) {
-        return { success: true };
-      }
-
-      // Fallback: if content script not ready, inject it first then retry
-      await chrome.scripting.executeScript({ target: { tabId }, files: ['content_gmail.js'] }).catch(() => {});
-      await new Promise(r => setTimeout(r, 500));
-
-      const retryResult = await chrome.tabs.sendMessage(tabId, {
-        type: 'gmail_open_first_and_reply',
-        data: { replyBody, searchQuery },
-      }).catch(() => null);
-
-      return retryResult || { success: false, error: 'Could not open the email thread.' };
-
-    } catch (err) {
-      return { success: false, error: err.message || 'Gmail find-and-reply failed.' };
-    }
+    return executeWithRecovery({
+      type: 'gmail_find_and_reply',
+      description: `Find the Gmail thread for "${searchQuery || ''}" and open reply`,
+    }, {
+      tabId,
+      token,
+      goal: `Find the Gmail thread for "${searchQuery || ''}" and open reply`,
+      maxRetries: 4,
+      disableModalRecovery: true,
+      executeAction: (_nextAction, executionContext) => executeGmailActionCore(
+        'find_and_reply',
+        executionContext.tabId || tabId,
+        { searchQuery, replyBody },
+        executionContext
+      ),
+    });
   }
 
   // ── GHOST DRIVE TASK: Delegated from Command Center dashboard ──
@@ -12460,10 +16890,6 @@ async function handleMessage(request, sender) {
           phase: request.data?.isLlmStep ? 'generating' : 'running_step',
         });
       }
-      await chrome.runtime.sendMessage({
-        type: 'replay_progress',
-        data: request.data,
-      });
     } catch {}
     return { success: true };
   }
@@ -12477,6 +16903,66 @@ async function handleMessage(request, sender) {
       }).catch(() => {});
     } catch {}
     return { received: true };
+  }
+
+  if (request.type === 'detect_form_fill_context') {
+    const requestedTabId = request?.data?.tabId || sender?.tab?.id;
+    if (!requestedTabId) {
+      return { success: false, error: 'No tabId available for form detection.' };
+    }
+
+    const { formSnapshot } = await collectFormFillContext(requestedTabId);
+    const currentForm = getCurrentFormRecord(formSnapshot || {});
+
+    return {
+      success: true,
+      supported: !!formSnapshot?.hasFillableForm,
+      formSnapshot,
+      summary: currentForm ? {
+        formId: currentForm.formId,
+        label: currentForm.label || 'Current form',
+        fieldCount: currentForm.fieldCount || currentForm.fields?.length || 0,
+      } : null,
+    };
+  }
+
+  if (request.type === 'execute_form_fill_capability') {
+    const requestedTabId = request?.data?.tabId || sender?.tab?.id;
+    if (!requestedTabId) {
+      return { success: false, error: 'No tabId available for form execution.' };
+    }
+
+    return executeFormFillCapability(
+      requestedTabId,
+      request?.data?.userGoal || '',
+      token,
+      {
+        ...(request?.data?.options || {}),
+        entryPath: request?.data?.options?.entryPath || 'execute_form_fill_capability_message',
+        fallbackToOldExplore: false,
+      }
+    );
+  }
+
+  if (request.type === 'trigger_fill_action') {
+    const requestedTabId = request?.data?.tabId || sender?.tab?.id;
+    if (!requestedTabId) {
+      return { success: false, error: 'No tabId available for Fill.' };
+    }
+
+    return runDedicatedFillCapability(
+      requestedTabId,
+      request?.data?.userGoal || 'Fill the visible form from my memory.',
+      token,
+      {
+        autoAdvance: true,
+        showHud: true,
+        maxPages: 6,
+        entryPath: 'trigger_fill_action',
+        fallbackToOldExplore: false,
+        ...(request?.data?.options || {}),
+      }
+    );
   }
 
   return { success: false, error: `Unknown message type: ${request.type}` };

@@ -12,9 +12,29 @@
 })(function buildEnhancivityExploreCompletionUtils() {
   'use strict';
 
+  const FLIGHT_GOAL_PATTERN = /\b(flight|flights|air ticket|air tickets|plane ticket|plane tickets|airfare|air fare|google flights)\b/i;
   const CHATBOT_HOST_PATTERN = /\b(chatgpt\.com|claude\.ai|gemini\.google\.com)\b/i;
   const CHATBOT_GOAL_PATTERN = /\b(chatgpt|claude|gemini|chatbot|ai assistant|llm)\b/i;
   const CHATBOT_SUBMIT_PATTERN = /\b(send|submit|ask|run|enter)\b/i;
+  const ROUTE_PATTERN = /\b(?:from|form)\s+(.+?)\s+\bto\b\s+(.+?)(?=\s+\b(?:for|on|at|tomorrow|today|tonight|next|this|return|depart|departure|cheapest|cheap|budget|under|round trip|roundtrip|one way|one-way|morning|afternoon|evening)\b|[,.!?]|$)/i;
+  const FLIGHT_RESULTS_KEYWORDS = [
+    'best departing flights',
+    'top departing flights',
+    'departing flights',
+    'returning flights',
+    'track prices',
+    'price graph',
+    'sort by',
+    'nonstop',
+    '1 stop',
+    '2 stops',
+    'bags',
+    'duration',
+    'airlines',
+    'flight options',
+    'choose outbound flight',
+    'choose return flight',
+  ];
 
   function normalizeText(value) {
     return String(value || '').toLowerCase();
@@ -34,6 +54,60 @@
       hash |= 0;
     }
     return String(hash);
+  }
+
+  function escapeRegExp(value) {
+    return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function normalizeLocationToken(value) {
+    return normalizeText(value)
+      .replace(/[^a-z0-9\s-]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function buildLocationPattern(location) {
+    const normalized = normalizeLocationToken(location);
+    if (!normalized) return null;
+
+    const parts = normalized.split(' ').filter((part) => part.length > 1);
+    if (!parts.length) return null;
+
+    return new RegExp(parts.map(escapeRegExp).join('\\s+'), 'i');
+  }
+
+  function isFlightSearchGoal(goal) {
+    return FLIGHT_GOAL_PATTERN.test(normalizeText(goal));
+  }
+
+  function extractFlightRoute(goal) {
+    if (!isFlightSearchGoal(goal)) return null;
+
+    const match = String(goal || '').match(ROUTE_PATTERN);
+    if (!match) return null;
+
+    const origin = normalizeLocationToken(match[1]);
+    const destination = normalizeLocationToken(match[2]);
+    if (!origin || !destination) return null;
+
+    return { origin, destination };
+  }
+
+  function contentMentionsLocation(content, location) {
+    const pattern = buildLocationPattern(location);
+    return !!pattern && pattern.test(String(content || ''));
+  }
+
+  function contentMentionsRoute(content, route) {
+    if (!route) return false;
+    return contentMentionsLocation(content, route.origin) &&
+      contentMentionsLocation(content, route.destination);
+  }
+
+  function hasFlightResultsKeywords(content) {
+    const lower = normalizeText(content);
+    return FLIGHT_RESULTS_KEYWORDS.some((keyword) => lower.includes(keyword));
   }
 
   function normalizeSubmittedChatText(value) {
@@ -141,7 +215,6 @@
       extractChatResponseFromMainContent(postMainContent, normalizedSubmitted)
     );
     if (!responseText) return null;
-
     const pendingGeneration = !!postChat.pendingGeneration ||
       /\b(generating answer|stop generating|stop response|stop responding|thinking|responding)\b/i.test(normalizeText(postMainContent));
     if (pendingGeneration) return null;
@@ -198,12 +271,52 @@
     return completion?.hint || null;
   }
 
+  function buildFlightCompletionHint({ goal, postActionSnapshot }) {
+    if (!isFlightSearchGoal(goal) || !postActionSnapshot) return null;
+
+    const content = String(postActionSnapshot.mainContent || '');
+    const lowerUrl = normalizeText(postActionSnapshot.url);
+    const route = extractFlightRoute(goal);
+    const routeVisible = route ? contentMentionsRoute(content, route) : false;
+    const resultsVisible = hasFlightResultsKeywords(content) || lowerUrl.includes('/travel/flights/search');
+
+    if (route && (!routeVisible || !resultsVisible)) return null;
+    if (!route && !resultsVisible) return null;
+
+    if (route) {
+      return `The requested flight route (${route.origin} to ${route.destination}) and live flight options appear visible on the page. If the prices satisfy the goal, you may complete the task.`;
+    }
+
+    return 'Live flight options appear visible on the page. If the requested trip details are already set, you may complete the task.';
+  }
+
+  function phaseHasFlightCompletionEvidence(stepLog, goal) {
+    if (!isFlightSearchGoal(goal) || !Array.isArray(stepLog) || stepLog.length === 0) return false;
+
+    const route = extractFlightRoute(goal);
+
+    return stepLog.some((entry) => {
+      if (!entry?.observation || entry?.result?.success === false) return false;
+
+      const observation = String(entry.observation || '');
+      const routeVisible = route ? contentMentionsRoute(observation, route) : true;
+      const resultsVisible = hasFlightResultsKeywords(observation) ||
+        normalizeText(observation).includes('/travel/flights/search');
+
+      return routeVisible && resultsVisible;
+    });
+  }
+
   return {
     buildChatCompletionHint,
     detectChatbotCompletion,
+    isFlightSearchGoal,
     isChatSubmissionAction,
+    extractFlightRoute,
+    buildFlightCompletionHint,
     looksLikeChatSurfaceSnapshot,
     normalizeSubmittedChatText,
+    phaseHasFlightCompletionEvidence,
     shouldWatchForChatCompletion,
   };
 });

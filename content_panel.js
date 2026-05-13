@@ -107,7 +107,17 @@
     setLoading(false);
     setStage('');
     try {
-      await chrome.storage.session.remove(['agentProgress', 'replayActivity', 'explorationActive', 'explorationResult', 'explorationProgress']);
+      await chrome.storage.session.remove([
+        'agentProgress',
+        'replayActivity',
+        'explorationActive',
+        'explorationResult',
+        'explorationProgress',
+        'orchestrationProgress',
+        'orchestrationResult',
+        'parallelExploreProgress',
+        'parallelExploreResult',
+      ]);
     } catch {}
     try {
       await chrome.runtime.sendMessage({ type: 'explore_cancel' });
@@ -119,6 +129,14 @@
       let settled = false;
       let timeout = null;
       let resultListener = null;
+
+      const armTimeout = () => {
+        if (timeout) clearTimeout(timeout);
+        timeout = setTimeout(
+          () => finish({ success: false, error: 'Exploration timed out after 10 minutes without progress.' }),
+          timeoutMs
+        );
+      };
 
       const cleanup = () => {
         if (settled) return;
@@ -136,19 +154,30 @@
       const abortResolver = () => finish({ cancelled: true });
       missionAbortResolvers.add(abortResolver);
 
-      timeout = setTimeout(() => finish({ success: false, error: 'Exploration timed out after 10 minutes.' }), timeoutMs);
+      armTimeout();
 
       resultListener = (changes, areaName) => {
         if (!isMissionRunActive(runId)) {
           finish({ cancelled: true });
           return;
         }
-        if (areaName !== 'session' || !changes.explorationResult) return;
-        finish(changes.explorationResult.newValue);
+        if (areaName !== 'session') return;
+        if (changes.explorationResult?.newValue) {
+          finish(changes.explorationResult.newValue);
+          return;
+        }
+
+        const progressTimestamp =
+          changes.agentProgress?.newValue?.timestamp ||
+          changes.explorationActive?.newValue?.lastProgressAt ||
+          changes.explorationActive?.newValue?.startedAt;
+        if (progressTimestamp) {
+          armTimeout();
+        }
       };
       chrome.storage.onChanged.addListener(resultListener);
 
-      chrome.storage.session.get(['explorationResult']).then(data => {
+      chrome.storage.session.get(['explorationResult', 'agentProgress', 'explorationActive']).then(data => {
         if (!isMissionRunActive(runId)) {
           finish({ cancelled: true });
           return;
@@ -156,6 +185,11 @@
         if (data.explorationResult) {
           chrome.storage.session.remove(['explorationResult']).catch(() => {});
           finish(data.explorationResult);
+          return;
+        }
+
+        if (data.agentProgress?.timestamp || data.explorationActive?.lastProgressAt || data.explorationActive?.startedAt) {
+          armTimeout();
         }
       }).catch(() => {});
     });
@@ -315,6 +349,7 @@
     <!-- Context Strip -->
     <div class="enh-context-strip">
       <span class="enh-context-badge" id="enh-context-badge">General</span>
+      <button class="enh-context-action-btn" id="enh-fill-action-btn" type="button">Fill</button>
     </div>
 
     <!-- Chat Area -->
@@ -396,6 +431,7 @@
   const minimizeBtn  = $('#enh-minimize-btn');
   const signOutBtn   = $('#enh-signout-btn');
   const contextBadge = $('#enh-context-badge');
+  const fillActionBtn = $('#enh-fill-action-btn');
   const chatArea     = $('#enh-chat-area');
   const greeting     = $('#enh-chat-greeting');
   const loadingBar   = $('#enh-loading-bar');
@@ -476,6 +512,7 @@
     // Restore state if available
     await restoreState();
     await initAgentProgressListener();
+    await refreshFillActionState();
 
     // Ensure panel state is persisted (so navigation re-injection knows panel is open)
     await saveState();
@@ -501,6 +538,122 @@
       contextBadge.style.color = '#fff';
     }
     promptInput.placeholder = PLACEHOLDERS[site] || PLACEHOLDERS.general;
+  }
+
+  function buildFillActionGoal() {
+    const extraContext = promptInput.value.trim();
+    if (!extraContext) return 'Fill the visible form from my memory.';
+    return `Fill the visible form from my memory. Additional context: ${extraContext}`;
+  }
+
+  function buildFillCapabilityResultData(result = {}) {
+    return {
+      action_type: 'FILL_CAPABILITY_RESULT',
+      headline: result?.statusReport?.headline || 'Fill finished',
+      primary_content: result?.statusReport?.summary || result?.error || 'Fill finished.',
+      fill_capability_result: result,
+    };
+  }
+
+  async function refreshFillActionState() {
+    if (!fillActionBtn) return;
+
+    fillActionBtn.dataset.supported = 'false';
+    fillActionBtn.title = 'Fill the visible form';
+
+    if (!currentTabId) return;
+
+    try {
+      const result = await sendToBackground('detect_form_fill_context', { tabId: currentTabId }, 15_000);
+      const supported = !!result?.supported;
+      fillActionBtn.dataset.supported = supported ? 'true' : 'false';
+      fillActionBtn.title = supported
+        ? 'Fill the visible form'
+        : 'No fillable form is visible right now. Click to check again.';
+    } catch {}
+  }
+
+  function renderFillCapabilityCard(container, data = {}) {
+    const fillResult = data.fill_capability_result || data;
+    const report = fillResult.statusReport || {};
+    const card = document.createElement('div');
+    card.className = 'enh-action-card';
+
+    const headline = document.createElement('p');
+    headline.className = 'enh-action-headline';
+    headline.textContent = data.headline || report.headline || 'Fill finished';
+    card.appendChild(headline);
+
+    const summary = document.createElement('p');
+    summary.className = 'enh-action-summary';
+    summary.textContent = data.primary_content || report.summary || 'Visible fields are filled.';
+    card.appendChild(summary);
+
+    if (Array.isArray(report.uploadLabels) && report.uploadLabels.length > 0) {
+      const uploadNote = document.createElement('div');
+      uploadNote.className = 'enh-action-preview';
+      uploadNote.textContent = `Manual upload required: ${report.uploadLabels.join(', ')}. Add the file yourself, then click Fill again to resume.`;
+      card.appendChild(uploadNote);
+    }
+
+    if (Array.isArray(report.outstandingLabels) && report.outstandingLabels.length > 0) {
+      const outstanding = document.createElement('p');
+      outstanding.className = 'enh-action-rationale';
+      outstanding.textContent = `Still unresolved: ${report.outstandingLabels.join(', ')}.`;
+      card.appendChild(outstanding);
+    }
+
+    const validationMessage = fillResult?.completion?.validationIssues?.find((issue) => issue?.invalidMessage)?.invalidMessage;
+    if (validationMessage) {
+      const validation = document.createElement('p');
+      validation.className = 'enh-action-rationale';
+      validation.textContent = `Validation issue: ${validationMessage}`;
+      card.appendChild(validation);
+    }
+
+    container.appendChild(card);
+  }
+
+  async function handleFillAction() {
+    const fillGoal = buildFillActionGoal();
+    setLoading(true);
+    setStage('Filling visible form...');
+
+    const result = await sendToBackground('trigger_fill_action', {
+      tabId: currentTabId,
+      userGoal: fillGoal,
+    }, 120_000);
+
+    setLoading(false);
+    setStage('');
+
+    if (!result?.success && !result?.partial) {
+      const errLabel = result?.errorType ? `[${result.errorType}] ` : '';
+      showError(errLabel + (result?.error || 'Fill failed. Please try again.'));
+      await refreshFillActionState();
+      return;
+    }
+
+    const responseData = buildFillCapabilityResultData(result);
+    const wrapper = document.createElement('div');
+    wrapper.className = 'enh-msg enh-msg-assistant';
+    renderResultsInto(wrapper, responseData);
+    resultsArea.appendChild(wrapper);
+    resultsArea.classList.remove('enh-hidden');
+    chatArea.scrollTop = chatArea.scrollHeight;
+
+    conversationMessages.push({
+      role: 'assistant',
+      content: responseData.primary_content,
+      data: responseData,
+      timestamp: Date.now(),
+    });
+    saveConversation();
+
+    promptInput.value = '';
+    submitBtn.disabled = true;
+    submitBtn.classList.remove('active');
+    await refreshFillActionState();
   }
 
   // ── Delegate Auto-Fill (removed — now handled via chrome.runtime.onMessage below) ──
@@ -725,10 +878,12 @@
   });
 
   submitBtn.addEventListener('click', () => handleSubmit());
+  fillActionBtn?.addEventListener('click', () => handleFillAction());
 
   async function handleSubmit() {
     const userPrompt = promptInput.value.trim();
     if (!userPrompt) return;
+    await cancelActiveMissionUi();
     const runId = beginMissionRun();
     lastUserPrompt = userPrompt;
 
@@ -919,6 +1074,35 @@
   // Agentic: searches Gmail for the email, opens it, pre-fills reply.
   // User only clicks Send — that's the 1% mile.
 
+  function extractFindAndReplyPromptEmail(text = '') {
+    const match = String(text || '').match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
+    return match ? match[0] : '';
+  }
+
+  function normalizeFindAndReplyPayload(data) {
+    let payload = {};
+    if (typeof data?.primary_content === 'object' && data.primary_content !== null && !Array.isArray(data.primary_content)) {
+      payload = { ...data.primary_content };
+    } else {
+      try {
+        payload = JSON.parse(data?.primary_content);
+      } catch {
+        payload = { replyBody: data?.primary_content };
+      }
+    }
+
+    const searchQuery = (
+      (typeof payload.searchQuery === 'string' ? payload.searchQuery.trim() : '') ||
+      extractFindAndReplyPromptEmail(lastUserPrompt || '')
+    ).trim();
+
+    return {
+      searchQuery,
+      replyBody: typeof payload.replyBody === 'string' ? payload.replyBody : '',
+      subject: typeof payload.subject === 'string' ? payload.subject : '',
+    };
+  }
+
   async function handleFindAndReply(data) {
     resultsArea.classList.remove('enh-hidden');
 
@@ -942,19 +1126,7 @@
     resultsArea.appendChild(wrapper);
     chatArea.scrollTop = chatArea.scrollHeight;
 
-    // Parse FIND_AND_REPLY payload from primary_content (may be object or JSON string)
-    let payload = {};
-    if (typeof data.primary_content === 'object' && data.primary_content !== null) {
-      payload = data.primary_content;
-    } else {
-      try {
-        payload = JSON.parse(data.primary_content);
-      } catch {
-        payload = { replyBody: data.primary_content };
-      }
-    }
-
-    const { searchQuery, replyBody, subject } = payload;
+    const { searchQuery, replyBody, subject } = normalizeFindAndReplyPayload(data);
 
     // BUG 2 FIX: Validate searchQuery before proceeding
     if (!searchQuery || !searchQuery.trim()) {
@@ -1055,6 +1227,11 @@
     // Billing blocked — show top-up prompt instead of action
     if (data._billing?.blocked) {
       renderBillingBlocked(container, data);
+      return;
+    }
+
+    if (data.action_type === 'FILL_CAPABILITY_RESULT') {
+      renderFillCapabilityCard(container, data);
       return;
     }
 
@@ -1924,13 +2101,22 @@
     card.appendChild(headline);
 
     const plan = data.explore_plan;
+    const missionPlan = {
+      ...plan,
+      missionId: data.missionId || plan.missionId || null,
+      threadId: data.threadId || plan.threadId || null,
+      controller: data.controller || plan.controller || null,
+      controllerVersion: data.controllerVersion || plan.controllerVersion || null,
+      originTabId: currentTabId || null,
+      originTabUrl: currentTabUrl || '',
+    };
 
     const planInfo = document.createElement('div');
     planInfo.className = 'enh-orch-plan-info';
 
     const goalEl = document.createElement('p');
     goalEl.className = 'enh-orch-criteria';
-    goalEl.textContent = plan.goal;
+    goalEl.textContent = missionPlan.goal;
     goalEl.style.fontWeight = '500';
     planInfo.appendChild(goalEl);
 
@@ -1938,7 +2124,7 @@
     strategyEl.className = 'enh-orch-criteria';
     strategyEl.style.opacity = '0.7';
     strategyEl.style.fontSize = '11px';
-    strategyEl.textContent = `Strategy: ${plan.strategy}`;
+    strategyEl.textContent = `Strategy: ${missionPlan.strategy}`;
     planInfo.appendChild(strategyEl);
 
     const budgetBadges = document.createElement('div');
@@ -1946,12 +2132,12 @@
 
     const stepBadge = document.createElement('span');
     stepBadge.className = 'enh-orch-site-badge';
-    stepBadge.textContent = `${plan.maxSteps} steps`;
+    stepBadge.textContent = `${missionPlan.maxSteps} steps`;
     budgetBadges.appendChild(stepBadge);
 
     const creditBadge = document.createElement('span');
     creditBadge.className = 'enh-orch-site-badge';
-    creditBadge.textContent = `~${plan.creditBudget} EU`;
+    creditBadge.textContent = `~${missionPlan.creditBudget} EU`;
     budgetBadges.appendChild(creditBadge);
 
     planInfo.appendChild(budgetBadges);
@@ -1974,7 +2160,7 @@
       resultsArea.appendChild(wrapper);
 
       setTimeout(() => {
-        if (isMissionRunActive(runId)) startExploration(plan, runId);
+        if (isMissionRunActive(runId)) startExploration(missionPlan, runId);
       }, 800);
     } else {
       const btnRow = document.createElement('div');
@@ -1994,7 +2180,7 @@
       exploreBtn.className = 'enh-btn enh-consent-btn-soft';
       exploreBtn.textContent = 'Explore Now';
       exploreBtn.addEventListener('click', () => {
-        if (isMissionRunActive(runId)) startExploration(plan, runId);
+        if (isMissionRunActive(runId)) startExploration(missionPlan, runId);
       });
       btnRow.appendChild(exploreBtn);
 
@@ -2088,12 +2274,14 @@
     chrome.storage.onChanged.addListener(explorationListener);
 
     // Get current tab
-    let tabId;
-    try {
-      const tabRes = await sendToBackground('GET_CURRENT_TAB', {});
-      tabId = tabRes?.tab?.id || null;
-    } catch {
-      tabId = null;
+    let tabId = explorePlan?.originTabId || currentTabId || null;
+    if (!tabId) {
+      try {
+        const tabRes = await sendToBackground('GET_CURRENT_TAB', {});
+        tabId = tabRes?.tab?.id || null;
+      } catch {
+        tabId = null;
+      }
     }
     if (!isMissionRunActive(runId)) {
       if (explorationListener) {
@@ -2108,7 +2296,13 @@
     const userPrompt = lastUserMsg?.content || explorePlan.goal;
 
     // Start exploration via background (fire-and-forget — result arrives via chrome.storage)
-    const startRes = await sendToBackground('explore_start', { explorePlan, tabId, userPrompt }, 10000);
+    const startRes = await sendToBackground('explore_start', {
+      explorePlan,
+      tabId,
+      userPrompt,
+      missionId: explorePlan?.missionId || null,
+      threadId: explorePlan?.threadId || null,
+    }, 10000);
     if (!isMissionRunActive(runId) || isSilentMissionStop(startRes)) {
       if (explorationListener) {
         chrome.storage.onChanged.removeListener(explorationListener);

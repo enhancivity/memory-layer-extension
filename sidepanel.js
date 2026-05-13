@@ -10,6 +10,7 @@
 // ── Constants ────────────────────────────────────────────────
 
 const PIPELINE_TIMEOUT_MS = 300000; // 5 minutes — chains span multiple sites and need time
+
 const PROCESS_REQUEST_TIMEOUT_MS = 20_000;
 
 const PLACEHOLDERS = {
@@ -51,6 +52,9 @@ let agentProgressState = null;
 let replayActivityState = null;
 let activeMissionRunId = 0;
 const missionAbortResolvers = new Set();
+let missionUiLocked = false;
+let missionLockedTabId = null;
+let missionUiLockRunId = 0;
 
 // ── DOM Refs ─────────────────────────────────────────────────
 
@@ -60,6 +64,7 @@ const authView     = $('#auth-view');
 const mainView     = $('#main-view');
 const settingsView = $('#settings-view');
 const contextBadge = $('#context-badge');
+const fillActionBtn = $('#fill-action-btn');
 const chatArea     = $('#chat-area');
 const greeting     = $('#chat-greeting');
 const loadingBar   = $('#loading-bar');
@@ -161,8 +166,66 @@ function isSilentMissionStop(res) {
   );
 }
 
+function isPageContextUrl(url = '') {
+  const value = String(url || '');
+  return !!value &&
+    !value.startsWith('chrome://') &&
+    !value.startsWith('chrome-extension://') &&
+    value !== 'about:blank';
+}
+
+function isPageContextTab(tab = null) {
+  return !!tab?.id && isPageContextUrl(tab.url || '');
+}
+
+async function getPreferredContextTab() {
+  const tabs = await chrome.tabs.query({ currentWindow: true });
+  if (!Array.isArray(tabs) || tabs.length === 0) return null;
+
+  const activePageTab = tabs.find((tab) => tab.active && isPageContextTab(tab));
+  if (activePageTab) return activePageTab;
+
+  const currentPageTab = tabs.find((tab) => tab.id === currentTabId && isPageContextTab(tab));
+  if (currentPageTab) return currentPageTab;
+
+  const firstPageTab = tabs.find((tab) => isPageContextTab(tab));
+  if (firstPageTab) return firstPageTab;
+
+  return tabs.find((tab) => tab.active) || tabs[0] || null;
+}
+
+async function refreshCurrentTabContext() {
+  try {
+    const tab = await getPreferredContextTab();
+    if (tab) {
+      currentTabId = tab.id;
+      currentTabUrl = tab.url || '';
+      currentSite = detectSite(currentTabUrl);
+      applyContext(currentSite);
+      await refreshFillActionState();
+    }
+  } catch { /* non-critical */ }
+}
+
+function lockMissionUi(tabId = currentTabId, runId = activeMissionRunId) {
+  missionUiLocked = true;
+  missionLockedTabId = tabId || currentTabId || null;
+  missionUiLockRunId = Number.isFinite(Number(runId)) ? Number(runId) : activeMissionRunId;
+}
+
+async function unlockMissionUi(runId = null) {
+  if (runId !== null && missionUiLockRunId && Number(runId) !== Number(missionUiLockRunId)) {
+    return;
+  }
+  missionUiLocked = false;
+  missionLockedTabId = null;
+  missionUiLockRunId = 0;
+  await refreshCurrentTabContext();
+}
+
 async function cancelActiveMissionUi() {
   activeMissionRunId += 1;
+  await unlockMissionUi();
   const resolvers = Array.from(missionAbortResolvers);
   missionAbortResolvers.clear();
   for (const resolve of resolvers) {
@@ -171,7 +234,17 @@ async function cancelActiveMissionUi() {
   setLoading(false);
   setStage('');
   try {
-    await chrome.storage.session.remove(['agentProgress', 'replayActivity', 'explorationActive', 'explorationResult', 'explorationProgress']);
+    await chrome.storage.session.remove([
+      'agentProgress',
+      'replayActivity',
+      'explorationActive',
+      'explorationResult',
+      'explorationProgress',
+      'orchestrationProgress',
+      'orchestrationResult',
+      'parallelExploreProgress',
+      'parallelExploreResult',
+    ]);
   } catch {}
   try {
     await chrome.runtime.sendMessage({ type: 'explore_cancel' });
@@ -183,6 +256,14 @@ function waitForExplorationOutcome(runId, timeoutMs = 600000) {
     let settled = false;
     let timeout = null;
     let resultListener = null;
+
+    const armTimeout = () => {
+      if (timeout) clearTimeout(timeout);
+      timeout = setTimeout(
+        () => finish({ success: false, error: 'Exploration timed out after 10 minutes without progress.' }),
+        timeoutMs
+      );
+    };
 
     const cleanup = () => {
       if (settled) return;
@@ -197,22 +278,33 @@ function waitForExplorationOutcome(runId, timeoutMs = 600000) {
       resolve(value);
     };
 
-    const abortResolver = () => finish({ cancelled: true });
-    missionAbortResolvers.add(abortResolver);
+      const abortResolver = () => finish({ cancelled: true });
+      missionAbortResolvers.add(abortResolver);
 
-    timeout = setTimeout(() => finish({ success: false, error: 'Exploration timed out after 10 minutes.' }), timeoutMs);
+    armTimeout();
 
     resultListener = (changes, areaName) => {
       if (!isMissionRunActive(runId)) {
         finish({ cancelled: true });
         return;
       }
-      if (areaName !== 'session' || !changes.explorationResult) return;
-      finish(changes.explorationResult.newValue);
+      if (areaName !== 'session') return;
+      if (changes.explorationResult?.newValue) {
+        finish(changes.explorationResult.newValue);
+        return;
+      }
+
+      const progressTimestamp =
+        changes.agentProgress?.newValue?.timestamp ||
+        changes.explorationActive?.newValue?.lastProgressAt ||
+        changes.explorationActive?.newValue?.startedAt;
+      if (progressTimestamp) {
+        armTimeout();
+      }
     };
     chrome.storage.onChanged.addListener(resultListener);
 
-    chrome.storage.session.get(['explorationResult']).then(data => {
+    chrome.storage.session.get(['explorationResult', 'agentProgress', 'explorationActive']).then(data => {
       if (!isMissionRunActive(runId)) {
         finish({ cancelled: true });
         return;
@@ -220,6 +312,11 @@ function waitForExplorationOutcome(runId, timeoutMs = 600000) {
       if (data.explorationResult) {
         chrome.storage.session.remove(['explorationResult']).catch(() => {});
         finish(data.explorationResult);
+        return;
+      }
+
+      if (data.agentProgress?.timestamp || data.explorationActive?.lastProgressAt || data.explorationActive?.startedAt) {
+        armTimeout();
       }
     }).catch(() => {});
   });
@@ -495,6 +592,140 @@ function applyContext(site) {
   promptInput.placeholder = PLACEHOLDERS[site] || PLACEHOLDERS.general;
 }
 
+function buildFillActionGoal() {
+  const extraContext = promptInput.value.trim();
+  if (!extraContext) return 'Fill the visible form from my memory.';
+  return `Fill the visible form from my memory. Additional context: ${extraContext}`;
+}
+
+function buildFillCapabilityResultData(result = {}) {
+  return {
+    action_type: 'FILL_CAPABILITY_RESULT',
+    headline: result?.statusReport?.headline || 'Fill finished',
+    primary_content: result?.statusReport?.summary || result?.error || 'Fill finished.',
+    fill_capability_result: result,
+  };
+}
+
+function renderFillCapabilityCard(container, data = {}) {
+  const fillResult = data.fill_capability_result || data;
+  const report = fillResult.statusReport || {};
+  const card = document.createElement('div');
+  card.className = 'action-card';
+
+  const headline = document.createElement('p');
+  headline.className = 'action-headline';
+  headline.textContent = data.headline || report.headline || 'Fill finished';
+  card.appendChild(headline);
+
+  const summary = document.createElement('p');
+  summary.className = 'action-summary';
+  summary.textContent = data.primary_content || report.summary || 'Visible fields are filled.';
+  card.appendChild(summary);
+
+  if (Array.isArray(report.uploadLabels) && report.uploadLabels.length > 0) {
+    const uploadNote = document.createElement('div');
+    uploadNote.className = 'action-preview';
+    uploadNote.textContent = `Manual upload required: ${report.uploadLabels.join(', ')}. Add the file yourself, then click Fill again to resume.`;
+    card.appendChild(uploadNote);
+  }
+
+  if (Array.isArray(report.outstandingLabels) && report.outstandingLabels.length > 0) {
+    const outstanding = document.createElement('p');
+    outstanding.className = 'action-rationale';
+    outstanding.textContent = `Still unresolved: ${report.outstandingLabels.join(', ')}.`;
+    card.appendChild(outstanding);
+  }
+
+  const validationMessage = fillResult?.completion?.validationIssues?.find((issue) => issue?.invalidMessage)?.invalidMessage;
+  if (validationMessage) {
+    const validation = document.createElement('p');
+    validation.className = 'action-rationale';
+    validation.textContent = `Validation issue: ${validationMessage}`;
+    card.appendChild(validation);
+  }
+
+  const meta = document.createElement('p');
+  meta.className = 'action-rationale';
+  meta.textContent = `${fillResult?.executionLog?.length || 0} fill action${(fillResult?.executionLog?.length || 0) === 1 ? '' : 's'} run using the dedicated Fill capability.`;
+  card.appendChild(meta);
+
+  container.appendChild(card);
+}
+
+async function refreshFillActionState() {
+  if (!fillActionBtn) return;
+
+  fillActionBtn.dataset.supported = 'false';
+  fillActionBtn.title = 'Fill the visible form';
+
+  if (!currentTabId) return;
+
+  try {
+    const result = await sendToBackground('detect_form_fill_context', { tabId: currentTabId }, 15_000);
+    const supported = !!result?.supported;
+    fillActionBtn.dataset.supported = supported ? 'true' : 'false';
+    fillActionBtn.title = supported
+      ? 'Fill the visible form'
+      : 'No fillable form is visible right now. Click to check again.';
+  } catch {}
+}
+
+async function handleFillAction() {
+  voiceInputController?.stop?.({ suppressSync: true });
+  await cancelActiveMissionUi();
+  const fillGoal = buildFillActionGoal();
+
+  if (greeting) greeting.style.display = 'none';
+
+  const userBubble = document.createElement('div');
+  userBubble.className = 'msg msg-user';
+  userBubble.textContent = 'Fill';
+  resultsArea.appendChild(userBubble);
+  resultsArea.classList.remove('hidden');
+  chatArea.scrollTop = chatArea.scrollHeight;
+
+  conversationMessages.push({ role: 'user', content: 'Fill', timestamp: Date.now() });
+  saveConversation();
+
+  promptInput.value = '';
+  syncPromptComposer();
+  setLoading(true);
+  setStage('Filling visible form...');
+
+  const result = await sendToBackground('trigger_fill_action', {
+    tabId: currentTabId,
+    userGoal: fillGoal,
+  }, 120_000);
+
+  setLoading(false);
+  setStage('');
+
+  if (!result?.success && !result?.partial) {
+    const errLabel = result?.errorType ? `[${result.errorType}] ` : '';
+    showError(errLabel + (result?.error || 'Fill failed. Please try again.'));
+    await refreshFillActionState();
+    return;
+  }
+
+  const responseData = buildFillCapabilityResultData(result);
+  const wrapper = document.createElement('div');
+  wrapper.className = 'msg msg-assistant';
+  renderResultsInto(wrapper, responseData);
+  resultsArea.appendChild(wrapper);
+  chatArea.scrollTop = chatArea.scrollHeight;
+
+  conversationMessages.push({
+    role: 'assistant',
+    content: responseData.primary_content,
+    data: responseData,
+    timestamp: Date.now(),
+  });
+  saveConversation();
+
+  await refreshFillActionState();
+}
+
 // ── Communication ────────────────────────────────────────────
 
 function sendToBackground(type, data, timeoutMs = PIPELINE_TIMEOUT_MS) {
@@ -555,7 +786,7 @@ async function initMainView() {
   await restoreActiveThreadId();
   // Get current active tab
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const tab = await getPreferredContextTab();
     if (tab) {
       currentTabId = tab.id;
       currentTabUrl = tab.url || '';
@@ -598,6 +829,7 @@ async function initMainView() {
     consumePendingDelegation(pendingDelegation);
   } catch { /* non-critical */ }
 
+  await refreshFillActionState();
   initVoiceInput();
   syncPromptComposer();
   promptInput.focus();
@@ -640,12 +872,18 @@ chrome.storage.onChanged.addListener((changes, area) => {
 // Side panel persists, so we update context when user switches tabs
 
 chrome.tabs.onActivated.addListener(async (activeInfo) => {
+  if (missionUiLocked && !(_navigationInFlight && activeInfo.tabId === missionLockedTabId)) {
+    return;
+  }
   try {
-    const tab = await chrome.tabs.get(activeInfo.tabId);
+    const activatedTab = await chrome.tabs.get(activeInfo.tabId);
+    const tab = isPageContextTab(activatedTab) ? activatedTab : await getPreferredContextTab();
+    if (!tab) return;
     currentTabId = tab.id;
     currentTabUrl = tab.url || '';
     currentSite = detectSite(currentTabUrl);
     applyContext(currentSite);
+    await refreshFillActionState();
 
     // If the agent just navigated to this tab, don't reset the conversation —
     // the conversation was already migrated to this tab's key in renderAutoExecute
@@ -662,6 +900,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
     currentTabUrl = changeInfo.url;
     currentSite = detectSite(currentTabUrl);
     applyContext(currentSite);
+    refreshFillActionState();
   }
 });
 
@@ -681,11 +920,13 @@ promptInput.addEventListener('input', () => {
 });
 
 submitBtn.addEventListener('click', () => handleSubmit());
+fillActionBtn?.addEventListener('click', () => handleFillAction());
 
 async function handleSubmit() {
   voiceInputController?.stop?.({ suppressSync: true });
   const userPrompt = promptInput.value.trim();
   if (!userPrompt) return;
+  await cancelActiveMissionUi();
   const runId = beginMissionRun();
   lastUserPrompt = userPrompt;
 
@@ -874,6 +1115,30 @@ async function handleFetchTasks(data) {
 
 // ── FIND_AND_REPLY Handler ───────────────────────────────────
 
+function normalizeFindAndReplyPayload(data) {
+  let payload = {};
+  if (typeof data?.primary_content === 'object' && data.primary_content !== null && !Array.isArray(data.primary_content)) {
+    payload = { ...data.primary_content };
+  } else {
+    try {
+      payload = JSON.parse(data?.primary_content);
+    } catch {
+      payload = { replyBody: data?.primary_content };
+    }
+  }
+
+  const searchQuery = (
+    (typeof payload.searchQuery === 'string' ? payload.searchQuery.trim() : '') ||
+    extractFirstEmailAddress(lastUserPrompt || '')
+  ).trim();
+
+  return {
+    searchQuery,
+    replyBody: typeof payload.replyBody === 'string' ? payload.replyBody : '',
+    subject: typeof payload.subject === 'string' ? payload.subject : '',
+  };
+}
+
 async function handleFindAndReply(data) {
   resultsArea.classList.remove('hidden');
 
@@ -897,14 +1162,7 @@ async function handleFindAndReply(data) {
   resultsArea.appendChild(wrapper);
   chatArea.scrollTop = chatArea.scrollHeight;
 
-  let payload = {};
-  if (typeof data.primary_content === 'object' && data.primary_content !== null) {
-    payload = data.primary_content;
-  } else {
-    try { payload = JSON.parse(data.primary_content); } catch { payload = { replyBody: data.primary_content }; }
-  }
-
-  const { searchQuery, replyBody, subject } = payload;
+  const { searchQuery, replyBody, subject } = normalizeFindAndReplyPayload(data);
 
   if (!searchQuery || !searchQuery.trim()) {
     statusEl.textContent = 'Cannot search: no sender or search query provided. Please specify who to reply to.';
@@ -991,6 +1249,11 @@ function renderResultsInto(container, data) {
 
   if (data._billing?.blocked) {
     renderBillingBlocked(container, data);
+    return;
+  }
+
+  if (data.action_type === 'FILL_CAPABILITY_RESULT') {
+    renderFillCapabilityCard(container, data);
     return;
   }
 
@@ -2217,12 +2480,21 @@ function renderExplorePlan(data, autoStart = true, runId = activeMissionRunId) {
   card.appendChild(headline);
 
   const plan = data.explore_plan;
+  const missionPlan = {
+    ...plan,
+    missionId: data.missionId || plan.missionId || null,
+    threadId: data.threadId || plan.threadId || null,
+    controller: data.controller || plan.controller || null,
+    controllerVersion: data.controllerVersion || plan.controllerVersion || null,
+    originTabId: currentTabId || null,
+    originTabUrl: currentTabUrl || '',
+  };
   const planInfo = document.createElement('div');
   planInfo.className = 'orch-plan-info';
 
   const goalEl = document.createElement('p');
   goalEl.className = 'orch-criteria';
-  goalEl.textContent = plan.goal;
+  goalEl.textContent = missionPlan.goal;
   goalEl.style.fontWeight = '500';
   planInfo.appendChild(goalEl);
 
@@ -2230,18 +2502,18 @@ function renderExplorePlan(data, autoStart = true, runId = activeMissionRunId) {
   strategyEl.className = 'orch-criteria';
   strategyEl.style.opacity = '0.7';
   strategyEl.style.fontSize = '11px';
-  strategyEl.textContent = `Strategy: ${plan.strategy}`;
+  strategyEl.textContent = `Strategy: ${missionPlan.strategy}`;
   planInfo.appendChild(strategyEl);
 
   const budgetBadges = document.createElement('div');
   budgetBadges.className = 'orch-site-badges';
   const stepBadge = document.createElement('span');
   stepBadge.className = 'orch-site-badge';
-  stepBadge.textContent = `${plan.maxSteps} steps`;
+  stepBadge.textContent = `${missionPlan.maxSteps} steps`;
   budgetBadges.appendChild(stepBadge);
   const creditBadge = document.createElement('span');
   creditBadge.className = 'orch-site-badge';
-  creditBadge.textContent = `~${plan.creditBudget} EU`;
+  creditBadge.textContent = `~${missionPlan.creditBudget} EU`;
   budgetBadges.appendChild(creditBadge);
   planInfo.appendChild(budgetBadges);
   card.appendChild(planInfo);
@@ -2260,8 +2532,13 @@ function renderExplorePlan(data, autoStart = true, runId = activeMissionRunId) {
     card.appendChild(statusEl);
     wrapper.appendChild(card);
     resultsArea.appendChild(wrapper);
-    setTimeout(() => {
-      if (isMissionRunActive(runId)) startExploration(plan, runId);
+    lockMissionUi(missionPlan.originTabId || currentTabId || null, runId);
+    setTimeout(async () => {
+      if (!isMissionRunActive(runId)) {
+        await unlockMissionUi(runId);
+        return;
+      }
+      startExploration(missionPlan, runId);
     }, 800);
   } else {
     const btnRow = document.createElement('div');
@@ -2279,7 +2556,7 @@ function renderExplorePlan(data, autoStart = true, runId = activeMissionRunId) {
     exploreBtn.className = 'btn consent-btn-soft';
     exploreBtn.textContent = 'Explore Now';
     exploreBtn.addEventListener('click', () => {
-      if (isMissionRunActive(runId)) startExploration(plan, runId);
+      if (isMissionRunActive(runId)) startExploration(missionPlan, runId);
     });
     btnRow.appendChild(exploreBtn);
     card.appendChild(btnRow);
@@ -2289,7 +2566,11 @@ function renderExplorePlan(data, autoStart = true, runId = activeMissionRunId) {
 }
 
 async function startExploration(explorePlan, runId = activeMissionRunId) {
-  if (!isMissionRunActive(runId)) return;
+  if (!isMissionRunActive(runId)) {
+    await unlockMissionUi(runId);
+    return;
+  }
+  lockMissionUi(explorePlan?.originTabId || currentTabId || null, runId);
   const exploreWrapper = document.createElement('div');
   exploreWrapper.className = 'msg msg-assistant';
   const hud = document.createElement('div');
@@ -2350,12 +2631,15 @@ async function startExploration(explorePlan, runId = activeMissionRunId) {
   };
   chrome.storage.onChanged.addListener(explorationListener);
 
-  let tabId;
-  try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    tabId = tab?.id || null;
-  } catch { tabId = null; }
+  let tabId = explorePlan?.originTabId || currentTabId || null;
+  if (!tabId) {
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      tabId = tab?.id || null;
+    } catch { tabId = null; }
+  }
   if (!isMissionRunActive(runId)) {
+    await unlockMissionUi(runId);
     if (explorationListener) { chrome.storage.onChanged.removeListener(explorationListener); explorationListener = null; }
     return;
   }
@@ -2364,13 +2648,21 @@ async function startExploration(explorePlan, runId = activeMissionRunId) {
   const lastUserMsg = conversationMessages.filter(m => m.role === 'user').pop();
   const userPrompt = lastUserMsg?.content || explorePlan.goal;
 
-  const startRes = await sendToBackground('explore_start', { explorePlan, tabId, userPrompt }, 10000);
+  const startRes = await sendToBackground('explore_start', {
+    explorePlan,
+    tabId,
+    userPrompt,
+    missionId: explorePlan?.missionId || null,
+    threadId: explorePlan?.threadId || null,
+  }, 10000);
   if (!isMissionRunActive(runId) || isSilentMissionStop(startRes)) {
+    await unlockMissionUi(runId);
     if (explorationListener) { chrome.storage.onChanged.removeListener(explorationListener); explorationListener = null; }
     return;
   }
 
   if (!startRes?.success && !startRes?.async) {
+    await unlockMissionUi(runId);
     chrome.storage.onChanged.removeListener(explorationListener);
     explorationListener = null;
     exploreWrapper.innerHTML = `<div class="action-card"><p class="error-message">${startRes?.error || 'Failed to start exploration.'}</p></div>`;
@@ -2382,6 +2674,7 @@ async function startExploration(explorePlan, runId = activeMissionRunId) {
 
   const res = await waitForExplorationOutcome(runId);
 
+  await unlockMissionUi(runId);
   if (explorationListener) { chrome.storage.onChanged.removeListener(explorationListener); explorationListener = null; }
   if (!isMissionRunActive(runId) || res?.cancelled) return;
 
@@ -2418,14 +2711,7 @@ async function startExploration(explorePlan, runId = activeMissionRunId) {
   conversationMessages.push({
     role: 'assistant',
     content: `[${presentation.headline}] ${presentation.body}`,
-    data: {
-      action_type: 'EXPLORE_RESULT',
-      goalResult: res.goalResult,
-      error: res.error || null,
-      errorType: res.errorType || null,
-      stepsUsed: res.stepsUsed,
-      creditsUsed: res.creditsUsed,
-    },
+    data: { action_type: 'EXPLORE_RESULT', goalResult: res.goalResult, error: res.error || null, errorType: res.errorType || null, stepsUsed: res.stepsUsed, creditsUsed: res.creditsUsed },
     timestamp: Date.now(),
   });
   saveConversation();
@@ -3009,47 +3295,38 @@ function renderLoginRequired(pauseReason, resumeStateKey, authType) {
       return;
     }
 
-    if (res?.success || res?.goalResult) {
-      const presentation = getExplorationOutcomePresentation(res || {});
-      const rWrapper = document.createElement('div');
-      rWrapper.className = 'msg msg-assistant';
-      const rCard = document.createElement('div');
-      rCard.className = 'action-card';
-      const h = document.createElement('p');
-      h.className = 'action-headline';
-      h.textContent = presentation.headline;
-      if (!res?.success && presentation.headline !== 'Partial Results') {
-        h.style.color = presentation.headline === 'Exploration Blocked' ? '#fbbf24' : '#fca5a5';
-      }
-      rCard.appendChild(h);
-      const r = document.createElement('div');
-      r.className = 'action-rationale';
-      r.style.whiteSpace = 'pre-wrap';
-      r.textContent = presentation.body;
-      rCard.appendChild(r);
-      if (res.stepsUsed) {
-        const m = document.createElement('p');
-        m.style.cssText = 'font-size:10px;opacity:0.5;margin-top:8px;';
-        m.textContent = `${res.stepsUsed} steps \u00B7 ${(res.creditsUsed || 0).toFixed(1)} EU`;
-        rCard.appendChild(m);
-      }
-      rWrapper.appendChild(rCard);
-      resultsArea.appendChild(rWrapper);
-      conversationMessages.push({
-        role: 'assistant',
-        content: `[${presentation.headline}] ${presentation.body}`,
-        data: { action_type: 'EXPLORE_RESULT', goalResult: res.goalResult, error: res.error || null, errorType: res.errorType || null, stepsUsed: res.stepsUsed, creditsUsed: res.creditsUsed },
-        timestamp: Date.now(),
-      });
-      saveConversation();
-    } else {
-      const errCard = document.createElement('div');
-      errCard.className = 'action-card';
-      errCard.innerHTML = `<p class="error-message">${res?.error || 'Exploration failed after resume.'}</p>`;
-      resultsArea.appendChild(errCard);
-      conversationMessages.push({ role: 'assistant', content: `[Exploration Failed] ${res?.error || 'Exploration failed after resume.'}`, timestamp: Date.now() });
-      saveConversation();
+    const presentation = getExplorationOutcomePresentation(res || {});
+    const rWrapper = document.createElement('div');
+    rWrapper.className = 'msg msg-assistant';
+    const rCard = document.createElement('div');
+    rCard.className = 'action-card';
+    const h = document.createElement('p');
+    h.className = 'action-headline';
+    h.textContent = presentation.headline;
+    if (!res?.success && presentation.headline !== 'Partial Results') {
+      h.style.color = presentation.headline === 'Exploration Blocked' ? '#fbbf24' : '#fca5a5';
     }
+    rCard.appendChild(h);
+    const r = document.createElement('div');
+    r.className = 'action-rationale';
+    r.style.whiteSpace = 'pre-wrap';
+    r.textContent = presentation.body;
+    rCard.appendChild(r);
+    if (res.stepsUsed) {
+      const m = document.createElement('p');
+      m.style.cssText = 'font-size:10px;opacity:0.5;margin-top:8px;';
+      m.textContent = `${res.stepsUsed} steps \u00B7 ${(res.creditsUsed || 0).toFixed(1)} EU`;
+      rCard.appendChild(m);
+    }
+    rWrapper.appendChild(rCard);
+    resultsArea.appendChild(rWrapper);
+    conversationMessages.push({
+      role: 'assistant',
+      content: `[${presentation.headline}] ${presentation.body}`,
+      data: { action_type: 'EXPLORE_RESULT', goalResult: res.goalResult, error: res.error || null, errorType: res.errorType || null, stepsUsed: res.stepsUsed, creditsUsed: res.creditsUsed },
+      timestamp: Date.now(),
+    });
+    saveConversation();
     resultsArea.classList.remove('hidden');
     chatArea.scrollTop = chatArea.scrollHeight;
     promptInput.focus();
@@ -3449,8 +3726,7 @@ function setupLearningMode() {
 }
 
 async function getActiveTab() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  return tab;
+  return getPreferredContextTab();
 }
 
 function startLearningPoll() {

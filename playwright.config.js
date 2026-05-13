@@ -1,7 +1,9 @@
 const { defineConfig } = require('@playwright/test');
+const runRealAuditSuite = process.env.PLAYWRIGHT_RUN_REAL_AUDIT === '1';
 
 module.exports = defineConfig({
   testDir: './tests/suites',
+  testIgnore: runRealAuditSuite ? [] : ['**/99-audit-agent.spec.js'],
   timeout: 60_000,
   retries: 1,
   workers: 1,

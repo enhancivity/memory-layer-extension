@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Enhancivity",
+  "name": "Enhancivity Memory Layer",
   "version": "2.0",
-  "description": "Your AI-powered productivity companion. Powered by 3-Tier Memory.",
+  "description": "Project memory for AI and work tools. Review context before inserting or saving.",
   "permissions": [
     "activeTab",
     "storage",
@@ -21,10 +21,21 @@
     "https://enhancivity.com/*",
     "http://localhost:3000/*",
     "http://localhost:3001/*",
-    "http://localhost:3002/*",
-    "http://localhost:3099/*"
+    "http://localhost:3002/*"
   ],
   "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "memory_layer_extractors.js",
+        "memory_layer_content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true,
+      "match_about_blank": true
+    },
     {
       "matches": [
         "https://mail.google.com/*"
@@ -53,8 +64,7 @@
         "https://enhancivity.com/*",
         "https://*.enhancivity.com/*",
         "http://localhost:3001/*",
-        "http://localhost:3002/*",
-        "http://localhost:3099/*"
+        "http://localhost:3002/*"
       ],
       "js": [
         "dashboard_bridge.js"
@@ -70,7 +80,7 @@
     }
   },
   "side_panel": {
-    "default_path": "sidepanel.html"
+    "default_path": "memory_layer_sidepanel.html"
   },
   "background": {
     "service_worker": "background.js"
